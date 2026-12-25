@@ -387,6 +387,15 @@ fn launch_action(app: &SteamApp) -> Action {
     .tone(Tone::Accent)
 }
 
+fn view_in_library_action(app: &SteamApp) -> Action {
+    Action::open_uri(
+        "view-in-library",
+        "View in library",
+        format!("steam://nav/games/details/{}", app.appid),
+    )
+    .icon(named_icon("library"))
+}
+
 fn store_action(app: &SteamApp) -> Action {
     store_action_with_title(app, "Open Store Page")
 }
@@ -433,6 +442,7 @@ fn build_actions(app: &SteamApp) -> ActionPanel {
             )
             .icon(named_icon("book"))
             .shortcut("Ctrl+Enter"),
+            view_in_library_action(app),
             store_action(app),
             copy_appid_action(app),
             browse_files_action(app),
@@ -447,6 +457,7 @@ fn build_detail_actions(app: &SteamApp) -> ActionPanel {
             title: Some("Actions".to_string()),
             actions: vec![
                 launch_action(app),
+                view_in_library_action(app),
                 store_action_with_title(app, "View on Steam Store"),
                 copy_appid_action(app),
                 browse_files_action(app),
@@ -1569,6 +1580,7 @@ mod tests {
             vec![
                 "launch",
                 "view-details",
+                "view-in-library",
                 "store",
                 "copy-appid",
                 "browse-files",
@@ -1585,35 +1597,43 @@ mod tests {
             &actions[1].kind,
             ActionKind::Callback { payload } if payload["appid"].as_u64() == Some(440)
         ));
+        assert_eq!(actions[2].id, "view-in-library");
+        assert_eq!(actions[2].title, "View in library");
         assert_eq!(
             actions[2].kind,
+            ActionKind::OpenUri {
+                uri: "steam://nav/games/details/440".to_string()
+            }
+        );
+        assert_eq!(
+            actions[3].kind,
             ActionKind::OpenUri {
                 uri: "steam://store/440".to_string()
             }
         );
         assert_eq!(
-            actions[3].kind,
+            actions[4].kind,
             ActionKind::CopyText {
                 text: "440".to_string(),
                 conceal: false
             }
         );
-        assert_eq!(actions[4].id, "browse-files");
-        assert_eq!(actions[4].title, "Browse Files");
+        assert_eq!(actions[5].id, "browse-files");
+        assert_eq!(actions[5].title, "Browse Files");
         assert_eq!(
-            actions[4].kind,
+            actions[5].kind,
             ActionKind::OpenUri {
                 uri: "file:///C:/Steam/steamapps/common/Team%20Fortress%202".to_string()
             }
         );
         assert_eq!(
-            actions[5].kind,
+            actions[6].kind,
             ActionKind::OpenUri {
                 uri: "steam://uninstall/440".to_string()
             }
         );
-        assert_eq!(actions[5].tone, Tone::Danger);
-        let confirm = actions[5].confirm.as_ref().expect("uninstall confirm");
+        assert_eq!(actions[6].tone, Tone::Danger);
+        let confirm = actions[6].confirm.as_ref().expect("uninstall confirm");
         assert!(confirm.destructive);
         assert_eq!(confirm.confirm_label, "Uninstall");
         assert!(confirm.title.contains("Team Fortress 2"));
@@ -1796,6 +1816,7 @@ mod tests {
             action_ids(detail_actions),
             vec![
                 "launch",
+                "view-in-library",
                 "store",
                 "copy-appid",
                 "browse-files",
@@ -1803,7 +1824,15 @@ mod tests {
                 "back"
             ]
         );
-        let store = detail_actions.sections[0].actions[1].clone();
+        let view_in_library = &detail_actions.sections[0].actions[1];
+        assert_eq!(view_in_library.title, "View in library");
+        assert_eq!(
+            view_in_library.kind,
+            ActionKind::OpenUri {
+                uri: "steam://nav/games/details/1245620".to_string()
+            }
+        );
+        let store = detail_actions.sections[0].actions[2].clone();
         assert_eq!(store.title, "View on Steam Store");
         assert_eq!(
             store.kind,
@@ -1811,7 +1840,7 @@ mod tests {
                 uri: "steam://store/1245620".to_string()
             }
         );
-        let browse = &detail_actions.sections[0].actions[3];
+        let browse = &detail_actions.sections[0].actions[4];
         assert_eq!(browse.title, "Browse Files");
         assert_eq!(
             browse.kind,
@@ -1819,7 +1848,7 @@ mod tests {
                 uri: "file:///D:/SteamLibrary/steamapps/common/Elden%20Ring".to_string()
             }
         );
-        let uninstall = &detail_actions.sections[0].actions[4];
+        let uninstall = &detail_actions.sections[0].actions[5];
         assert_eq!(uninstall.tone, Tone::Danger);
         let confirm = uninstall.confirm.as_ref().expect("uninstall confirm");
         assert!(confirm.destructive);
