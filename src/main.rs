@@ -1427,4 +1427,19 @@ mod tests {
         assert_eq!(fake.index_attempts, 1);
         assert!(fake.index_entries.is_empty());
     }
+
+    #[test]
+    fn manifest_declares_steam_icon_asset() {
+        let manifest = include_str!("../plugin.toml");
+        assert!(
+            manifest
+                .lines()
+                .any(|line| line.trim() == r#"icon = "assets/steam.svg""#),
+            "plugin.toml should declare the Steam icon"
+        );
+        let svg = include_str!("../assets/steam.svg");
+        assert!(svg.starts_with("<svg"));
+        assert!(svg.contains(r#"viewBox="0 0 64 64""#));
+        assert!(svg.contains(r#"d="M11.979 0"#));
+    }
 }

@@ -5,6 +5,7 @@ protocol = 1
 description = "Browse and launch installed Steam games from your local Steam library."
 author = "Runecall"
 homepage = "https://github.com/runecall/runecall-steam"
+icon = "assets/steam.svg"
 
 [executable]
 windows = "target/release/runecall-steam.exe"

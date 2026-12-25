@@ -19,6 +19,7 @@ A standalone Runecall reference plugin for browsing and launching your local Ste
   - flat `librarycache/<AppID>_library_600x900.jpg`, `librarycache/<AppID>_header.jpg`
   - falls back to the built-in `game` icon when artwork is missing.
 - **Preferences**: `steam_path` directory override used when auto-detection fails.
+- **Plugin icon**: `assets/steam.svg` is declared as the manifest icon and appears in Runecall plugin rows, root search, and view headers. Commands inherit it automatically.
 - **Multi-drive libraries**: games installed in secondary Steam library folders are discovered automatically. Runecall resolves `$STEAM_LIBRARIES` from `<STEAM_DIR>/steamapps/libraryfolders.vdf`, so paths such as `D:\SteamLibrary` stay readable without widening permissions beyond your Steam folders.
 
 ## Project layout
@@ -26,6 +27,7 @@ A standalone Runecall reference plugin for browsing and launching your local Ste
 ```text
 Cargo.toml
 plugin.toml          Runecall manifest (protocol = 1)
+assets/steam.svg     Steam plugin icon (SVG, rasterized by Runecall)
 src/main.rs          Plugin trait implementation, UI builders, end-to-end run_io test
 src/steam.rs         Steam discovery, classification, artwork lookup, formatting
 src/vdf.rs           Pure Rust Valve KeyValues (VDF/ACF) parser
@@ -119,6 +121,10 @@ Runecall resolves `$STEAM_DIR` for `fs_read` from the `STEAM_DIR` environment va
 - `stdout` carries only newline-delimited JSON-RPC 2.0 messages.
 - `stderr` is used for human-readable diagnostics only.
 - The crate uses `#![deny(unsafe_code)]` and edition 2024.
+
+## Credits
+
+The Steam logo path in `assets/steam.svg` is adapted from [Simple Icons](https://simpleicons.org/) (CC0 1.0). Steam and the Steam logo are trademarks of Valve Corporation. This project is not affiliated with or endorsed by Valve.
 
 ## Verification
 
