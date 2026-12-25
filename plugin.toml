@@ -42,6 +42,6 @@ default = ""
 
 [permissions]
 open_uri = ["steam", "https"]
-fs_read = ["$STEAM_DIR"]
+fs_read = ["$STEAM_DIR", "$STEAM_LIBRARIES"]
 registry_read = ["HKCU\\Software\\Valve\\Steam"]
 clipboard = true

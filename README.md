@@ -19,6 +19,7 @@ A standalone Runecall reference plugin for browsing and launching your local Ste
   - flat `librarycache/<AppID>_library_600x900.jpg`, `librarycache/<AppID>_header.jpg`
   - falls back to the built-in `game` icon when artwork is missing.
 - **Preferences**: `steam_path` directory override used when auto-detection fails.
+- **Multi-drive libraries**: games installed in secondary Steam library folders are discovered automatically. Runecall resolves `$STEAM_LIBRARIES` from `<STEAM_DIR>/steamapps/libraryfolders.vdf`, so paths such as `D:\SteamLibrary` stay readable without widening permissions beyond your Steam folders.
 
 ## Project layout
 
@@ -98,16 +99,16 @@ Manifest permissions:
 ```toml
 [permissions]
 open_uri = ["steam", "https"]
-fs_read = ["$STEAM_DIR"]
+fs_read = ["$STEAM_DIR", "$STEAM_LIBRARIES"]
 registry_read = ["HKCU\\Software\\Valve\\Steam"]
 clipboard = true
 ```
 
 ## Filesystem permission scoping and edge cases
 
-Runecall resolves `$STEAM_DIR` for `fs_read` from the `STEAM_DIR` environment variable first, then the Windows registry value `HKCU\Software\Valve\Steam\SteamPath`, then common default Steam install paths. Only paths under that resolved Steam root are readable by the plugin.
+Runecall resolves `$STEAM_DIR` for `fs_read` from the `STEAM_DIR` environment variable first, then the Windows registry value `HKCU\Software\Valve\Steam\SteamPath`, then common default Steam install paths. `$STEAM_LIBRARIES` is a multi-root variable: Runecall reads the `path` entries from `<STEAM_DIR>/steamapps/libraryfolders.vdf` (modern object format and legacy numeric entries) and allows those library folders as read-only roots. Only paths under the resolved Steam root or a listed Steam library folder are readable by the plugin.
 
-- **Secondary libraries on other drives**: `libraryfolders.vdf` may list folders such as `D:\SteamLibrary` that fall outside `$STEAM_DIR`. Runecall denies `host.fs_read_text` and `host.fs_list_dir` for those paths. The plugin logs the denial to stderr, records the library as skipped, and continues loading games from every readable library. It never fails the whole view because one library is unreadable.
+- **Secondary libraries on other drives**: paths such as `D:\SteamLibrary` are allowed automatically through `$STEAM_LIBRARIES`. If a library listed in `libraryfolders.vdf` still cannot be read (for example it is missing, detached, or the manifest declares only `$STEAM_DIR`), Runecall denies those reads, the plugin logs the denial to stderr, records the library as skipped, and continues loading games from every readable library. It never fails the whole view because one library is unreadable.
 - **Custom `steam_path` preference**: if the override points somewhere different from the host's resolved `$STEAM_DIR`, reads for that override are denied. The plugin falls back to registry and default detection. To sideload from a custom Steam folder, set the `STEAM_DIR` environment variable for Runecall to match that folder.
 - **Missing or malformed Steam files**: a missing `libraryfolders.vdf` falls back to the main Steam `steamapps` folder; malformed VDF/ACF files are logged to stderr and skipped without crashing.
 - **Missing artwork cache**: every game simply falls back to the built-in `game` icon.
