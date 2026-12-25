@@ -387,7 +387,7 @@ fn browse_files_action(app: &SteamApp) -> Action {
     Action::open_uri(
         "browse-files",
         "Browse Files",
-        format!("steam://open/installfolder/{}", app.appid),
+        steam::file_uri(&steam::install_folder(app)),
     )
     .icon(named_icon("folder"))
 }
@@ -417,6 +417,7 @@ fn build_actions(app: &SteamApp) -> ActionPanel {
             .shortcut("Ctrl+Enter"),
             store_action(app),
             copy_appid_action(app),
+            browse_files_action(app),
             uninstall_action(app),
         ],
     })
@@ -1547,7 +1548,14 @@ mod tests {
                 .iter()
                 .map(|action| action.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["launch", "view-details", "store", "copy-appid", "uninstall"]
+            vec![
+                "launch",
+                "view-details",
+                "store",
+                "copy-appid",
+                "browse-files",
+                "uninstall"
+            ]
         );
         assert_eq!(
             actions[0].kind,
@@ -1572,14 +1580,22 @@ mod tests {
                 conceal: false
             }
         );
+        assert_eq!(actions[4].id, "browse-files");
+        assert_eq!(actions[4].title, "Browse Files");
         assert_eq!(
             actions[4].kind,
+            ActionKind::OpenUri {
+                uri: "file:///C:/Steam/steamapps/common/Team%20Fortress%202".to_string()
+            }
+        );
+        assert_eq!(
+            actions[5].kind,
             ActionKind::OpenUri {
                 uri: "steam://uninstall/440".to_string()
             }
         );
-        assert_eq!(actions[4].tone, Tone::Danger);
-        let confirm = actions[4].confirm.as_ref().expect("uninstall confirm");
+        assert_eq!(actions[5].tone, Tone::Danger);
+        let confirm = actions[5].confirm.as_ref().expect("uninstall confirm");
         assert!(confirm.destructive);
         assert_eq!(confirm.confirm_label, "Uninstall");
         assert!(confirm.title.contains("Team Fortress 2"));
@@ -1782,7 +1798,7 @@ mod tests {
         assert_eq!(
             browse.kind,
             ActionKind::OpenUri {
-                uri: "steam://open/installfolder/1245620".to_string()
+                uri: "file:///D:/SteamLibrary/steamapps/common/Elden%20Ring".to_string()
             }
         );
         let uninstall = &detail_actions.sections[0].actions[4];

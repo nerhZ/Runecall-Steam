@@ -154,6 +154,35 @@ pub fn join_path(base: &str, child: &str) -> String {
     }
 }
 
+pub fn install_folder(app: &SteamApp) -> String {
+    let common = join_path(&join_path(&app.library_folder, "steamapps"), "common");
+    let installdir = app.installdir.trim().trim_matches(['/', '\\']);
+    if installdir.is_empty() {
+        common
+    } else {
+        join_path(&common, &installdir.replace('\\', "/"))
+    }
+}
+
+pub fn file_uri(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let mut encoded = String::with_capacity(normalized.len() + 8);
+    for byte in normalized.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    if normalized.starts_with("//") {
+        format!("file:{encoded}")
+    } else if normalized.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
 fn push_candidate(candidates: &mut Vec<String>, raw: &str) {
     let normalized = normalize_path(raw);
     if normalized.is_empty() {
@@ -961,6 +990,44 @@ mod tests {
             hero_artwork.get(&5100).map(String::as_str),
             Some("C:/Steam/appcache/librarycache/5100_library_capsule.jpg")
         );
+    }
+
+    #[test]
+    fn builds_install_folder_paths_and_file_uris() {
+        let mut app = test_app(1_245_620, "Elden Ring", SteamAppKind::Game, 70, 0);
+        app.library_folder = "D:/SteamLibrary".to_string();
+        app.installdir = "Elden Ring".to_string();
+        assert_eq!(
+            install_folder(&app),
+            "D:/SteamLibrary/steamapps/common/Elden Ring"
+        );
+        assert_eq!(
+            file_uri(&install_folder(&app)),
+            "file:///D:/SteamLibrary/steamapps/common/Elden%20Ring"
+        );
+
+        app.installdir = "   ".to_string();
+        assert_eq!(install_folder(&app), "D:/SteamLibrary/steamapps/common");
+        assert_eq!(
+            file_uri(&install_folder(&app)),
+            "file:///D:/SteamLibrary/steamapps/common"
+        );
+
+        app.installdir = "Game #1 100%".to_string();
+        assert_eq!(
+            file_uri(&install_folder(&app)),
+            "file:///D:/SteamLibrary/steamapps/common/Game%20%231%20100%25"
+        );
+
+        assert_eq!(
+            file_uri("/home/user/.local/share/Steam/steamapps/common/Hades"),
+            "file:///home/user/.local/share/Steam/steamapps/common/Hades"
+        );
+        assert_eq!(
+            file_uri(r"\\server\share\Steam Library\Game"),
+            "file://server/share/Steam%20Library/Game"
+        );
+        assert_eq!(file_uri("C:/Games/Caf\u{e9}"), "file:///C:/Games/Caf%C3%A9");
     }
 
     #[test]

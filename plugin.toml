@@ -43,7 +43,7 @@ default = ""
 
 [permissions]
 network = ["store.steampowered.com"]
-open_uri = ["steam", "https"]
+open_uri = ["steam", "https", "file"]
 fs_read = ["$STEAM_DIR", "$STEAM_LIBRARIES"]
 registry_read = ["HKCU\\Software\\Valve\\Steam"]
 clipboard = true

@@ -9,7 +9,7 @@ A standalone Runecall reference plugin for browsing and launching your local Ste
   - Recently Played (sorted by last played)
   - Largest First (sorted by install size)
   - Tools and Extras (Steamworks Common Redistributables, Proton/Linux runtimes, and soundtracks)
-- **Game actions**: Launch Game (`steam://run/<AppID>`), View Details, View on Steam Store, Copy AppID, Browse Files, and Uninstall Game with a destructive confirmation dialog.
+- **Game actions**: Launch Game (`steam://run/<AppID>`), View Details, View on Steam Store, Copy AppID, Browse Files (opens the local install folder in File Explorer / the system file manager through a percent-encoded `file://` URI), and Uninstall Game with a destructive confirmation dialog. Grid tiles and the detail view expose the same action panel.
 - **Rich details view**: wide landscape hero banners (`library_hero.jpg`, `header.jpg`, or `library_capsule.jpg`, falling back to the portrait poster), Markdown description and highlights, Installation section, and a metadata panel with developer, release date, user score, genre/category tags, local play time, store link, size, last played date, library folder, and AppID.
 - **Keyless Steam Store enrichment**: opening a game detail fetches public data from `store.steampowered.com` (app details and review summary, no API key) through Runecall's host HTTP RPC. Results are cached locally for 7 days under `store:v1:<AppID>`, so repeat opens are instant and offline. On a cache miss the detail view opens immediately with local data and fills in progressively; failures are ignored independently and fall back cleanly to local metadata.
 - **Local play time**: reads `userdata/<id>/config/localconfig.vdf` when present, takes the highest `Playtime` value across accounts, and shows it as hours or minutes. Missing or malformed files are skipped.
@@ -106,7 +106,7 @@ Manifest permissions:
 ```toml
 [permissions]
 network = ["store.steampowered.com"]
-open_uri = ["steam", "https"]
+open_uri = ["steam", "https", "file"]
 fs_read = ["$STEAM_DIR", "$STEAM_LIBRARIES"]
 registry_read = ["HKCU\\Software\\Valve\\Steam"]
 clipboard = true
@@ -120,6 +120,7 @@ Runecall resolves `$STEAM_DIR` for `fs_read` from the `STEAM_DIR` environment va
 - **Custom `steam_path` preference**: if the override points somewhere different from the host's resolved `$STEAM_DIR`, reads for that override are denied. The plugin falls back to registry and default detection. To sideload from a custom Steam folder, set the `STEAM_DIR` environment variable for Runecall to match that folder.
 - **Missing or malformed Steam files**: a missing `libraryfolders.vdf` falls back to the main Steam `steamapps` folder; malformed VDF/ACF files are logged to stderr and skipped without crashing.
 - **Missing artwork cache**: portraits fall back to the built-in `game` icon; detail views fall back from wide hero banners to the portrait poster and then to no hero image.
+- **Browse Files**: derives the folder from `<library_folder>/steamapps/common/<installdir>` (falling back to `steamapps/common` when `installdir` is empty) and opens it as a `file://` URI through Runecall's host `open_uri` handler. Spaces and special characters are percent-encoded, and Windows drive paths, Unix paths, and UNC paths are supported.
 - **Store enrichment and offline use**: the plugin only contacts `store.steampowered.com` when opening a detail view without a fresh cache entry. Requests time out after 5 seconds, failures are independent, malformed or partial responses are ignored, and nothing is cached unless useful data was returned. Cached entries live in Runecall's plugin cache for 7 days (`604800` seconds) and can be replaced by a later successful fetch after expiry.
 - **Play time lookup**: play time comes from `<STEAM_DIR>/userdata/<id>/config/localconfig.vdf` files capped at 4 MiB. Missing, unreadable, oversized, or malformed account files are skipped, and only installed AppIDs are kept, taking the maximum across accounts.
 - **No Steam installation**: the library grid shows an empty state explaining how to configure detection, and `sync-library` replaces the root-search index with zero entries to clear stale results.
