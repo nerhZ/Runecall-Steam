@@ -16,7 +16,7 @@ id = "library"
 title = "Steam Library"
 subtitle = "Browse and launch installed Steam games"
 mode = "view"
-keyword = "ste"
+keyword = "st"
 keywords = ["steam", "games", "play"]
 placeholder = "Search Steam games..."
 

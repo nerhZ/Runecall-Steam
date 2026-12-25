@@ -20,7 +20,7 @@ Wide landscape hero art, a Markdown description and Highlights list, and a right
 
 ## Features
 
-- **Steam Library (`ste`) view**
+- **Steam Library (`st`) view**
   - 5-column portrait grid of installed games using local Steam cover art.
   - Filters for All Games, Recently Played, Largest First, and Tools & Extras (Steamworks Common Redistributables, Proton/Linux runtimes, and soundtracks).
   - Client-side filtering for instant search across large libraries.
@@ -78,15 +78,15 @@ The manifest expects:
 
 3. Restart or reload plugins in Runecall.
 4. Open Runecall and either:
-   - type `ste` and press `Enter` to open the Steam Library grid, or
-   - type `ste <game>` to jump straight into a filtered library view.
+   - type `st` and press `Enter` to open the Steam Library grid, or
+   - type `st <game>` to jump straight into a filtered library view.
 5. Optional: run `sync-library` once from Settings to populate root search immediately. Opening the Steam Library also refreshes the index automatically on each scan.
 
 ## Commands
 
 | Command | Mode | Keyword | Purpose |
 |---|---|---|---|
-| `library` | `view` | `ste` | Browse, search, filter, and launch installed Steam games |
+| `library` | `view` | `st` | Browse, search, filter, and launch installed Steam games |
 | `sync-library` | `index` | - | Rebuild root-search entries for installed games |
 | `open-steam` | `no-view` | - | Bring the Steam client to the front with `steam://open/main` |
 
