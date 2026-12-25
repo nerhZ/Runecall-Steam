@@ -1,72 +1,62 @@
 # Runecall Steam Plugin
 
-A standalone Runecall reference plugin for browsing and launching your local Steam library. It reads Steam's local VDF/ACF files and uses Runecall's host HTTP/cache RPCs for optional keyless store enrichment, so it needs no direct network, HTTP, Win32, or async runtime dependencies.
+A standalone [Runecall](https://github.com/runecall/rune-command) plugin for browsing and launching your local Steam library, with a fast 5-column cover grid, a rich game detail view, optional keyless Steam Store enrichment, and automatic root-search indexing.
+
+It talks to Steam's local VDF/ACF files and uses Runecall's host RPCs for filesystem access, store requests, caching, and opening links or folders. The plugin itself needs no direct network, HTTP, Win32, or async runtime dependencies.
+
+## Screenshots
+
+### Steam Library
+
+![Steam Library grid](docs/images/library.png)
+
+A dense cover grid with local Steam artwork, Installed and Update badges, 0 ms client-side search, quick filters (All Games, Recently Played, Largest First, Tools & Extras), and a full action panel on every tile.
+
+### Game Details
+
+![Game detail view](docs/images/detail.png)
+
+Wide landscape hero art, a Markdown description and Highlights list, and a right-hand panel with developer, release date, user score, tags, play time, store link, install size, last played date, library folder, and AppID.
 
 ## Features
 
-- **Steam Library (`ste`)** view: a 5-column portrait grid of installed games with local cover art, install/update badges, client-side 0 ms search, and filter dropdown:
-  - All Games
-  - Recently Played (sorted by last played)
-  - Largest First (sorted by install size)
-  - Tools and Extras (Steamworks Common Redistributables, Proton/Linux runtimes, and soundtracks)
-- **Game actions**: Launch Game (`steam://run/<AppID>`), View Details, View in library (`steam://nav/games/details/<AppID>`), View on Steam Store, Copy AppID, Browse Files (opens the local install folder in File Explorer / the system file manager through a percent-encoded `file://` URI), and Uninstall Game with a destructive confirmation dialog. Grid tiles and the detail view expose the same action set.
-- **Rich details view**: wide landscape hero banners (`library_hero.jpg`, `header.jpg`, or `library_capsule.jpg`, falling back to the portrait poster), Markdown description and highlights, Installation section, and a metadata panel with developer, release date, user score, genre/category tags, local play time, store link, size, last played date, library folder, and AppID.
-- **Keyless Steam Store enrichment**: opening a game detail fetches public data from `store.steampowered.com` (app details and review summary, no API key) through Runecall's host HTTP RPC. Results are cached locally for 7 days under `store:v1:<AppID>`, so repeat opens are instant and offline. On a cache miss the detail view opens immediately with local data and fills in progressively; failures are ignored independently and fall back cleanly to local metadata.
-- **Local play time**: reads `userdata/<id>/config/localconfig.vdf` when present, takes the highest `Playtime` value across accounts, and shows it as hours or minutes. Missing or malformed files are skipped.
-- **Automatic root-search sync**: opening the Steam Library scans installed games and calls `host.index_replace` with game entries (excluding tools, redistributables, and soundtracks). Opening `ste ` once populates 0 ms root-search quick launch. This call is best-effort and any failure is logged to stderr without failing the grid.
-- **Sync Steam Library (`sync-library`)**: explicit index refresh command that rebuilds the root-search entries.
-- **Open Steam (`open-steam`)**: brings the Steam client to the front with `steam://open/main` and closes the overlay with a success toast.
-- **Local artwork**: resolves cached Steam artwork from `appcache/librarycache/` in direct, hashed, and flat layouts:
-  - hashed layout: `librarycache/<AppID>/<hash>/` subdirectories (one level deep) are scanned alongside direct children of `librarycache/<AppID>/`; direct children win when the same filename exists in both places, filenames match case-insensitively, and `library_hero_blur.jpg` is ignored
-  - portrait posters: `library_600x900.jpg` > `library_600x900_2x.jpg` > `library_capsule.jpg` > `library_capsule_2x.jpg` > `header.jpg` > `library_header.jpg`
-  - wide hero banners: `library_hero.jpg` > `library_hero_2x.jpg` > `header.jpg` > `library_header.jpg` > `library_capsule.jpg` > `library_capsule_2x.jpg`; falls back to the portrait poster when no wide banner exists
-  - flat fallbacks: `librarycache/<AppID>_library_600x900.jpg`, `<AppID>_library_capsule.jpg`, `<AppID>_library_hero.jpg`, `<AppID>_header.jpg`
-  - falls back to the built-in `game` icon when no artwork is available.
-- **Preferences**: `steam_path` directory override used when auto-detection fails.
-- **Plugin icon**: `assets/steam.svg` is declared as the manifest icon and appears in Runecall plugin rows, root search, and view headers. Commands inherit it automatically.
-- **Multi-drive libraries**: games installed in secondary Steam library folders are discovered automatically. Runecall resolves `$STEAM_LIBRARIES` from `<STEAM_DIR>/steamapps/libraryfolders.vdf`, so paths such as `D:\SteamLibrary` stay readable without widening permissions beyond your Steam folders.
+- **Steam Library (`ste`) view**
+  - 5-column portrait grid of installed games using local Steam cover art.
+  - Filters for All Games, Recently Played, Largest First, and Tools & Extras (Steamworks Common Redistributables, Proton/Linux runtimes, and soundtracks).
+  - Client-side filtering for instant search across large libraries.
+  - Installed and Update badges derived from Steam's `StateFlags`.
+- **Rich game detail view**
+  - Wide hero banners (`library_hero.jpg`, `header.jpg`, or `library_capsule.jpg`) with fallback to portrait posters.
+  - Markdown body with the game title, store description when available, a Highlights list of categories and genres, and an Installation section.
+  - Metadata panel with developer, release date, user score (`92% Very Positive`), colored genre/category tags, local play time, Steam Store link, size on disk, last played date, library folder, and AppID.
+- **Keyless Steam Store enrichment**
+  - Uses public Steam Store endpoints for app details and review summaries. No API keys, accounts, or extra Cargo dependencies.
+  - Fetches through Runecall's `host.http_fetch` with a 5-second timeout and 7-day host cache (`store:v1:<AppID>`).
+  - Cache hits open instantly. On a miss, the detail view appears immediately with local data and fills in progressively; the final frame is replaced in place.
+  - Failures are independent per endpoint and fall back cleanly to local metadata with no error banner.
+- **Local play time**
+  - Reads `userdata/<id>/config/localconfig.vdf`, takes the highest `Playtime` value across accounts, and shows it as hours or minutes when above zero.
+- **Complete action set**
+  - Launch Game (`steam://run/<AppID>`)
+  - View Details (grid tiles)
+  - View in library (`steam://nav/games/details/<AppID>`)
+  - View in Steam Store (`steam://store/<AppID>`)
+  - Copy AppID
+  - Browse Files (opens the real install folder `<library_folder>/steamapps/common/<installdir>` in File Explorer or the system file manager via a percent-encoded `file://` URI)
+  - Uninstall Game (`steam://uninstall/<AppID>`) with a destructive confirmation dialog
+  - Back (`Esc`) on the detail view
+- **Automatic root-search indexing**
+  - Opening the Steam Library scans installed games and calls `host.index_replace` with game-only entries (tools, redistributables, and soundtracks excluded), so `elden ring` or another game title launches directly from root search at 0 ms.
+  - Automatic indexing is best-effort in `open_command`: failures are logged to stderr and never block the grid.
+  - `sync-library` explicitly rebuilds the index; `open-steam` brings Steam to the front.
+- **Multi-drive libraries**
+  - Secondary Steam library folders such as `D:\SteamLibrary` work automatically through Runecall's `$STEAM_LIBRARIES` read root, resolved from `<STEAM_DIR>/steamapps/libraryfolders.vdf`.
+- **Plugin icon**
+  - `assets/steam.svg` is declared as the manifest icon and appears in Runecall plugin rows, root search, and view headers. Commands inherit it automatically.
 
-## Project layout
+## Quick Start
 
-```text
-Cargo.toml
-plugin.toml          Runecall manifest (protocol = 1)
-assets/steam.svg     Monochrome Steam plugin icon (24x24 SVG, rasterized by Runecall)
-src/main.rs          Plugin trait implementation, UI builders, end-to-end run_io test
-src/steam.rs         Steam discovery, classification, artwork/hero lookup, playtime, formatting
-src/store.rs         Keyless Steam Store enrichment parsing, HTML cleanup, and 7-day caching
-src/vdf.rs           Pure Rust Valve KeyValues (VDF/ACF) parser
-```
-
-## Dependencies
-
-`Cargo.toml` uses the minimal dependency set:
-
-- `runecall-plugin-sdk` (currently a local path dependency for development)
-- `serde` and `serde_json`
-
-### Local development dependency
-
-This repository is developed alongside a `rune-command` checkout as a sibling directory:
-
-```toml
-[dependencies]
-runecall-plugin-sdk = { path = "../rune-command/crates/runecall-plugin-sdk" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-```
-
-Once the SDK is published, a standalone checkout can switch to a git tag or crates.io dependency. Keep `protocol = 1` compatible:
-
-```toml
-# Git tag (development / pre-publish)
-runecall-plugin-sdk = { git = "https://github.com/runecall/rune-command", tag = "v0.1.0" }
-
-# crates.io (after v1 stabilizes)
-runecall-plugin-sdk = "0.1"
-```
-
-## Build
+### Build
 
 ```powershell
 cargo build --release
@@ -77,31 +67,36 @@ The manifest expects:
 - Windows: `target/release/runecall-steam.exe`
 - Linux: `target/release/runecall-steam`
 
-## Testing with Runecall
+### Sideload into Runecall
 
-1. Build the release binary so the path in `plugin.toml` exists:
-
-   ```powershell
-   cargo build --release
-   ```
-
-2. Add the repository directory to Runecall's `config.toml`:
+1. Build the release binary so the executable path in `plugin.toml` exists.
+2. Add this repository to Runecall's `config.toml`:
 
    ```toml
    plugin_dev_paths = ["C:/bruh/Git/runecall-steam"]
    ```
 
-3. Restart or reload plugins in Runecall, then run the `sync-library` command once from Settings if you want to populate root search immediately. Opening the `Steam Library` (`ste`) view also refreshes the root-search index automatically.
+3. Restart or reload plugins in Runecall.
+4. Open Runecall and either:
+   - type `ste` and press `Enter` to open the Steam Library grid, or
+   - type `ste <game>` to jump straight into a filtered library view.
+5. Optional: run `sync-library` once from Settings to populate root search immediately. Opening the Steam Library also refreshes the index automatically on each scan.
 
-## Commands and permissions
+## Commands
 
 | Command | Mode | Keyword | Purpose |
 |---|---|---|---|
-| `library` | `view` | `ste` | Browse and launch installed Steam games |
+| `library` | `view` | `ste` | Browse, search, filter, and launch installed Steam games |
 | `sync-library` | `index` | - | Rebuild root-search entries for installed games |
-| `open-steam` | `no-view` | - | Bring Steam to the front |
+| `open-steam` | `no-view` | - | Bring the Steam client to the front with `steam://open/main` |
 
-Manifest permissions:
+### Preferences
+
+| Key | Kind | Purpose |
+|---|---|---|
+| `steam_path` | directory | Optional manual Steam installation folder when auto-detection fails |
+
+## Permissions
 
 ```toml
 [permissions]
@@ -112,30 +107,111 @@ registry_read = ["HKCU\\Software\\Valve\\Steam"]
 clipboard = true
 ```
 
-## Filesystem permission scoping and edge cases
+- `network`: only `store.steampowered.com`, used for optional Store detail and review enrichment.
+- `open_uri`: Steam client navigation/actions, HTTPS store links, and local `file://` install folders.
+- `fs_read`: local Steam files, artwork, and secondary library folders.
+- `registry_read`: reads the Windows `SteamPath` value when available.
+- `clipboard`: copies AppIDs.
 
-Runecall resolves `$STEAM_DIR` for `fs_read` from the `STEAM_DIR` environment variable first, then the Windows registry value `HKCU\Software\Valve\Steam\SteamPath`, then common default Steam install paths. `$STEAM_LIBRARIES` is a multi-root variable: Runecall reads the `path` entries from `<STEAM_DIR>/steamapps/libraryfolders.vdf` (modern object format and legacy numeric entries) and allows those library folders as read-only roots. Only paths under the resolved Steam root or a listed Steam library folder are readable by the plugin.
+Runecall enforces all of these at the host boundary, so the plugin never performs direct OS or network I/O.
 
-- **Secondary libraries on other drives**: paths such as `D:\SteamLibrary` are allowed automatically through `$STEAM_LIBRARIES`. If a library listed in `libraryfolders.vdf` still cannot be read (for example it is missing, detached, or the manifest declares only `$STEAM_DIR`), Runecall denies those reads, the plugin logs the denial to stderr, records the library as skipped, and continues loading games from every readable library. It never fails the whole view because one library is unreadable.
-- **Custom `steam_path` preference**: if the override points somewhere different from the host's resolved `$STEAM_DIR`, reads for that override are denied. The plugin falls back to registry and default detection. To sideload from a custom Steam folder, set the `STEAM_DIR` environment variable for Runecall to match that folder.
-- **Missing or malformed Steam files**: a missing `libraryfolders.vdf` falls back to the main Steam `steamapps` folder; malformed VDF/ACF files are logged to stderr and skipped without crashing.
-- **Missing artwork cache**: portraits fall back to the built-in `game` icon; detail views fall back from wide hero banners to the portrait poster and then to no hero image.
-- **Browse Files**: derives the folder from `<library_folder>/steamapps/common/<installdir>` (falling back to `steamapps/common` when `installdir` is empty) and opens it as a `file://` URI through Runecall's host `open_uri` handler. Spaces and special characters are percent-encoded, and Windows drive paths, Unix paths, and UNC paths are supported.
-- **Store enrichment and offline use**: the plugin only contacts `store.steampowered.com` when opening a detail view without a fresh cache entry. Requests time out after 5 seconds, failures are independent, malformed or partial responses are ignored, and nothing is cached unless useful data was returned. Cached entries live in Runecall's plugin cache for 7 days (`604800` seconds) and can be replaced by a later successful fetch after expiry.
-- **Play time lookup**: play time comes from `<STEAM_DIR>/userdata/<id>/config/localconfig.vdf` files capped at 4 MiB. Missing, unreadable, oversized, or malformed account files are skipped, and only installed AppIDs are kept, taking the maximum across accounts.
-- **No Steam installation**: the library grid shows an empty state explaining how to configure detection, and `sync-library` replaces the root-search index with zero entries to clear stale results.
+## How It Works
 
-## Diagnostics and protocol
+### Library discovery
+
+- Resolves the Steam root from the `steam_path` preference, then Windows registry `HKCU\Software\Valve\Steam\SteamPath`, then common Windows/Linux install locations.
+- Reads `steamapps/libraryfolders.vdf` and every `appmanifest_*.acf` across readable libraries.
+- Missing, unreadable, or malformed files are logged to stderr and skipped without failing the whole view.
+- Apps are classified as games, redistributables, tools (Proton/Linux runtimes), or soundtracks so filters and root-search indexing stay clean.
+
+### Local artwork
+
+Artwork is resolved from `<STEAM_DIR>/appcache/librarycache/` across direct, hashed, and flat layouts:
+
+- **Hashed layout:** scans direct children of `librarycache/<AppID>/` plus one level of `<hash>/` subdirectories. Direct children win when the same filename exists in both places; filenames match case-insensitively; `library_hero_blur.jpg` is ignored.
+- **Poster priority:** `library_600x900.jpg` > `library_600x900_2x.jpg` > `library_capsule.jpg` > `library_capsule_2x.jpg` > `header.jpg` > `library_header.jpg`.
+- **Hero priority:** `library_hero.jpg` > `library_hero_2x.jpg` > `header.jpg` > `library_header.jpg` > `library_capsule.jpg` > `library_capsule_2x.jpg`, then fallback to the portrait poster.
+- **Flat fallbacks:** `<AppID>_library_600x900.jpg`, `<AppID>_library_capsule.jpg`, `<AppID>_library_hero.jpg`, `<AppID>_header.jpg`.
+- Missing artwork falls back to the built-in `game` icon (grid) or no hero image (detail view).
+
+### Store enrichment flow
+
+For a detail request:
+
+1. Check `host.cache_get("store:v1:<AppID>")`. A useful cached payload returns immediately with a `Push` frame and no HTTP requests.
+2. On a miss, emit a loading `Push` frame via `ui.render` so the detail view opens immediately with the hero banner and local metadata.
+3. Fetch `https://store.steampowered.com/api/appdetails?appids=<AppID>&l=english` and `https://store.steampowered.com/appreviews/<AppID>?json=1&num_per_page=0&language=all&purchase_type=all` through `host.http_fetch`.
+4. Parse each response independently. If either returns useful data, merge the results and cache the JSON for 7 days (`604800` seconds).
+5. Return a `Replace` frame with the enriched detail view, or the local-only view when both requests fail or return nothing useful.
+
+The description is cleaned of HTML tags and common entities before being placed into Markdown. Inline tags are removed without inserting stray spaces, and plain angle-bracket text is preserved.
+
+### Play time
+
+`userdata/<id>/config/localconfig.vdf` files are read with a 4 MiB cap. Only installed AppIDs are kept and the maximum `Playtime` across accounts wins. Missing, oversized, or malformed account files are skipped. Values render as `45 min`, `42.6 hours`, or are omitted at zero.
+
+## Edge Cases and Troubleshooting
+
+- **Secondary libraries on other drives:** `D:\SteamLibrary` and similar paths are allowed automatically through `$STEAM_LIBRARIES`. If a listed library still cannot be read (missing drive, denied permission, or a host without the variable), the plugin logs it to stderr, records it as skipped, and loads games from every readable library.
+- **Custom `steam_path` preference:** the override must resolve inside the host's `STEAM_DIR` root. If it differs, reads are denied and the plugin falls back to registry/default detection. Set the `STEAM_DIR` environment variable for Runecall to match a custom install if needed.
+- **Windows and Unix paths:** `Browse Files` percent-encodes spaces, `#`, `%`, and non-ASCII bytes, and handles Windows drive paths, Unix paths, and UNC paths.
+- **Store offline or rate-limited:** detail views still open with local metadata and no error banner. Partial responses are cached if they contain useful data; expired entries are refetched on a later open.
+- **Play time missing:** older Steam accounts or missing `localconfig.vdf` simply omit the Play Time row.
+- **No Steam installation:** the grid shows an empty state explaining how to configure detection. `sync-library` still calls `host.index_replace` with zero entries to clear stale root-search results.
+
+## Development
+
+### Dependencies
+
+`Cargo.toml` uses only:
+
+- `runecall-plugin-sdk`
+- `serde` (derive)
+- `serde_json`
+
+Zero Win32, HTTP, Tokio, or async crates are used.
+
+The SDK currently comes from a sibling checkout:
+
+```toml
+[dependencies]
+runecall-plugin-sdk = { path = "../rune-command/crates/runecall-plugin-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+```
+
+Once the SDK is published, standalone checkouts can switch to a git tag or crates.io:
+
+```toml
+# Git tag (development / pre-publish)
+runecall-plugin-sdk = { git = "https://github.com/runecall/rune-command", tag = "v0.1.0" }
+
+# crates.io (after v1 stabilizes)
+runecall-plugin-sdk = "0.1"
+```
+
+Keep `protocol = 1` compatible.
+
+### Project Layout
+
+```text
+Cargo.toml
+plugin.toml          Runecall manifest (protocol = 1)
+assets/steam.svg     Monochrome Steam plugin icon (24x24 SVG)
+docs/images/         README screenshots
+src/main.rs          Plugin trait implementation, UI builders, end-to-end run_io tests
+src/steam.rs         Steam discovery, classification, artwork/hero lookup, playtime, formatting
+src/store.rs         Keyless Steam Store enrichment parsing, HTML cleanup, and 7-day caching
+src/vdf.rs           Pure Rust Valve KeyValues (VDF/ACF) parser
+```
+
+### Diagnostics and Protocol
 
 - `stdout` carries only newline-delimited JSON-RPC 2.0 messages.
 - `stderr` is used for human-readable diagnostics only.
 - The crate uses `#![deny(unsafe_code)]` and edition 2024.
 
-## Credits
-
-The Steam logo path in `assets/steam.svg` is adapted from [Simple Icons](https://simpleicons.org/) (CC0 1.0). Steam and the Steam logo are trademarks of Valve Corporation. This project is not affiliated with or endorsed by Valve.
-
-## Verification
+### Verification
 
 ```powershell
 cargo fmt --check
@@ -143,3 +219,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test --quiet
 cargo build --release
 ```
+
+## Credits
+
+The Steam logo path in `assets/steam.svg` is adapted from [Simple Icons](https://simpleicons.org/) (CC0 1.0). Steam and the Steam logo are trademarks of Valve Corporation. This project is not affiliated with or endorsed by Valve.
