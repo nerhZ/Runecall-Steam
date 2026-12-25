@@ -42,6 +42,7 @@ required = false
 default = ""
 
 [permissions]
+network = ["store.steampowered.com"]
 open_uri = ["steam", "https"]
 fs_read = ["$STEAM_DIR", "$STEAM_LIBRARIES"]
 registry_read = ["HKCU\\Software\\Valve\\Steam"]

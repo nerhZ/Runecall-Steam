@@ -9,6 +9,7 @@ use runecall_plugin_sdk::proto::rpc::FsDirEntry;
 use crate::vdf;
 
 pub const MAX_VDF_BYTES: usize = 1024 * 1024;
+pub const MAX_LOCALCONFIG_BYTES: usize = 4 * 1024 * 1024;
 pub const STEAM_REGISTRY_KEY: &str = "HKCU\\Software\\Valve\\Steam";
 pub const STEAM_REGISTRY_VALUE: &str = "SteamPath";
 pub const REDISTRIBUTABLES_APPID: u64 = 228980;
@@ -21,8 +22,9 @@ pub const FILTER_TOOLS: &str = "tools";
 pub const STATE_UPDATE_REQUIRED: u32 = 0x2;
 pub const STATE_UPDATE_QUEUED: u32 = 0x8;
 
-const NESTED_ARTWORK_CANDIDATES: [&str; 3] =
+const POSTER_NESTED_CANDIDATES: [&str; 3] =
     ["library_600x900.jpg", "library_capsule.jpg", "header.jpg"];
+const HERO_NESTED_CANDIDATES: [&str; 3] = ["library_hero.jpg", "header.jpg", "library_capsule.jpg"];
 
 pub trait SteamHost {
     fn read_text(&mut self, path: &str, max_bytes: usize) -> Result<String, String>;
@@ -75,6 +77,8 @@ pub struct LibrarySnapshot {
     pub steam_root: Option<String>,
     pub apps: Vec<SteamApp>,
     pub artwork: HashMap<u64, String>,
+    pub hero_artwork: HashMap<u64, String>,
+    pub playtime_minutes: HashMap<u64, u64>,
     pub skipped_libraries: Vec<String>,
 }
 
@@ -122,12 +126,17 @@ fn is_drive_root(path: &str) -> bool {
 }
 
 pub fn join_path(base: &str, child: &str) -> String {
-    let base = base.trim_end_matches('/');
-    let child = child.trim_start_matches('/');
+    let separator = if base.contains('\\') && !base.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let base = base.trim_end_matches(['/', '\\']);
+    let child = child.trim_start_matches(['/', '\\']);
     if base.is_empty() {
         format!("/{child}")
     } else {
-        format!("{base}/{child}")
+        format!("{base}{separator}{child}")
     }
 }
 
@@ -278,64 +287,133 @@ pub fn load_library(
     }
 
     apps.sort_by(compare_by_name);
-    snapshot.artwork = resolve_artwork(host, &root, &apps);
+    let (artwork, hero_artwork) = resolve_artwork_maps(host, &root, &apps);
+    let installed_appids: HashSet<u64> = apps.iter().map(|app| app.appid).collect();
+    let playtime_minutes = load_playtimes(host, &root, &installed_appids);
+    snapshot.artwork = artwork;
+    snapshot.hero_artwork = hero_artwork;
+    snapshot.playtime_minutes = playtime_minutes;
     snapshot.apps = apps;
     snapshot
 }
 
-pub fn resolve_artwork(
+pub fn resolve_artwork_maps(
     host: &mut impl SteamHost,
     root: &str,
     apps: &[SteamApp],
-) -> HashMap<u64, String> {
+) -> (HashMap<u64, String>, HashMap<u64, String>) {
     let mut artwork = HashMap::new();
+    let mut hero_artwork = HashMap::new();
     let cache_dir = join_path(&join_path(root, "appcache"), "librarycache");
     let Ok(top_entries) = host.list_dir(&cache_dir) else {
-        return artwork;
+        return (artwork, hero_artwork);
     };
 
     for app in apps {
         let appid = app.appid.to_string();
-        let mut resolved = None;
-
-        if let Some(dir_entry) = top_entries
+        let nested_children = top_entries
             .iter()
             .find(|entry| entry.is_dir && entry.name == appid)
-            && let Ok(children) = host.list_dir(&dir_entry.path)
-        {
-            for candidate in NESTED_ARTWORK_CANDIDATES {
-                if let Some(child) = children
-                    .iter()
-                    .find(|entry| !entry.is_dir && entry.name.as_str() == candidate)
-                {
-                    resolved = Some(child.path.clone());
-                    break;
-                }
-            }
-        }
+            .and_then(|entry| host.list_dir(&entry.path).ok());
+        let nested = nested_children.as_deref();
 
-        if resolved.is_none() {
-            let flat_candidates = [
-                format!("{appid}_library_600x900.jpg"),
-                format!("{appid}_header.jpg"),
-            ];
-            for candidate in &flat_candidates {
-                if let Some(entry) = top_entries
-                    .iter()
-                    .find(|entry| !entry.is_dir && entry.name.as_str() == candidate.as_str())
-                {
-                    resolved = Some(entry.path.clone());
-                    break;
-                }
-            }
-        }
+        let poster = pick_nested_artwork(nested, &POSTER_NESTED_CANDIDATES).or_else(|| {
+            pick_flat_artwork(
+                &top_entries,
+                &[
+                    format!("{appid}_library_600x900.jpg"),
+                    format!("{appid}_header.jpg"),
+                ],
+            )
+        });
+        let hero = pick_nested_artwork(nested, &HERO_NESTED_CANDIDATES)
+            .or_else(|| {
+                pick_flat_artwork(
+                    &top_entries,
+                    &[
+                        format!("{appid}_library_hero.jpg"),
+                        format!("{appid}_header.jpg"),
+                    ],
+                )
+            })
+            .or_else(|| poster.clone());
 
-        if let Some(path) = resolved {
+        if let Some(path) = poster {
             artwork.insert(app.appid, path);
+        }
+        if let Some(path) = hero {
+            hero_artwork.insert(app.appid, path);
         }
     }
 
-    artwork
+    (artwork, hero_artwork)
+}
+
+fn pick_nested_artwork(entries: Option<&[FsDirEntry]>, candidates: &[&str]) -> Option<String> {
+    let entries = entries?;
+    for candidate in candidates {
+        if let Some(entry) = entries
+            .iter()
+            .find(|entry| !entry.is_dir && entry.name.as_str() == *candidate)
+        {
+            return Some(entry.path.clone());
+        }
+    }
+    None
+}
+
+fn pick_flat_artwork(entries: &[FsDirEntry], candidates: &[String]) -> Option<String> {
+    for candidate in candidates {
+        if let Some(entry) = entries
+            .iter()
+            .find(|entry| !entry.is_dir && entry.name.as_str() == candidate.as_str())
+        {
+            return Some(entry.path.clone());
+        }
+    }
+    None
+}
+
+pub fn load_playtimes(
+    host: &mut impl SteamHost,
+    root: &str,
+    installed_appids: &HashSet<u64>,
+) -> HashMap<u64, u64> {
+    let mut combined: HashMap<u64, u64> = HashMap::new();
+    let userdata_dir = join_path(root, "userdata");
+    let Ok(accounts) = host.list_dir(&userdata_dir) else {
+        return combined;
+    };
+
+    for account in accounts {
+        if !account.is_dir {
+            continue;
+        }
+        let localconfig = join_path(&join_path(&account.path, "config"), "localconfig.vdf");
+        let text = match host.read_text(&localconfig, MAX_LOCALCONFIG_BYTES) {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("runecall-steam: skipping playtime file {localconfig}: {error}");
+                continue;
+            }
+        };
+        let playtimes = match vdf::parse_playtime_vdf(&text) {
+            Ok(playtimes) => playtimes,
+            Err(error) => {
+                eprintln!("runecall-steam: skipping malformed {localconfig}: {error}");
+                continue;
+            }
+        };
+        for (appid, minutes) in playtimes {
+            if !installed_appids.contains(&appid) {
+                continue;
+            }
+            let slot = combined.entry(appid).or_insert(0);
+            *slot = (*slot).max(minutes);
+        }
+    }
+
+    combined
 }
 
 pub fn apps_for_filter<'a>(apps: &'a [SteamApp], filter_id: &str) -> Vec<&'a SteamApp> {
@@ -421,6 +499,17 @@ pub fn format_last_played(last_played: u64) -> String {
     } else {
         format!("Last played {}", unix_to_utc_date(last_played))
     }
+}
+
+pub fn format_playtime(minutes: u64) -> Option<String> {
+    if minutes == 0 {
+        return None;
+    }
+    if minutes < 60 {
+        return Some(format!("{minutes} min"));
+    }
+    let hours = minutes as f64 / 60.0;
+    Some(format!("{hours:.1} hours"))
 }
 
 #[cfg(test)]
@@ -544,7 +633,7 @@ mod tests {
             test_app(440, "Team Fortress 2", SteamAppKind::Game, 24, 0),
             test_app(620, "Portal 2", SteamAppKind::Game, 30, 0),
         ];
-        let artwork = resolve_artwork(&mut host, "C:/Steam", &apps);
+        let (artwork, hero_artwork) = resolve_artwork_maps(&mut host, "C:/Steam", &apps);
 
         assert_eq!(
             artwork.get(&1_245_620).map(String::as_str),
@@ -555,6 +644,15 @@ mod tests {
             Some("C:/Steam/appcache/librarycache/440_library_600x900.jpg")
         );
         assert!(!artwork.contains_key(&620));
+        assert_eq!(
+            hero_artwork.get(&1_245_620).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/1245620/header.jpg")
+        );
+        assert_eq!(
+            hero_artwork.get(&440).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/440_header.jpg")
+        );
+        assert!(!hero_artwork.contains_key(&620));
     }
 
     #[test]
@@ -573,7 +671,7 @@ mod tests {
             test_app(200, "Flat Header Only", SteamAppKind::Game, 1, 0),
             test_app(300, "No Art", SteamAppKind::Game, 1, 0),
         ];
-        let artwork = resolve_artwork(&mut host, "C:/Steam", &apps);
+        let (artwork, hero_artwork) = resolve_artwork_maps(&mut host, "C:/Steam", &apps);
         assert_eq!(
             artwork.get(&100).map(String::as_str),
             Some("C:/Steam/appcache/librarycache/100/library_capsule.jpg")
@@ -583,9 +681,100 @@ mod tests {
             Some("C:/Steam/appcache/librarycache/200_header.jpg")
         );
         assert!(!artwork.contains_key(&300));
+        assert_eq!(
+            hero_artwork.get(&100).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/100/library_capsule.jpg")
+        );
+        assert_eq!(
+            hero_artwork.get(&200).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/200_header.jpg")
+        );
+        assert!(!hero_artwork.contains_key(&300));
 
         let mut empty_host = FakeHost::default();
-        assert!(resolve_artwork(&mut empty_host, "C:/Steam", &apps).is_empty());
+        assert_eq!(
+            resolve_artwork_maps(&mut empty_host, "C:/Steam", &apps),
+            (HashMap::new(), HashMap::new())
+        );
+    }
+
+    #[test]
+    fn resolves_hero_artwork_priority_flat_and_poster_fallback() {
+        let mut host = FakeHost::default();
+        for file in [
+            "100/library_600x900.jpg",
+            "100/library_hero.jpg",
+            "100/header.jpg",
+            "100/library_capsule.jpg",
+            "110/library_600x900.jpg",
+            "110/header.jpg",
+            "110/library_capsule.jpg",
+            "120/library_600x900.jpg",
+            "120/library_capsule.jpg",
+            "130_library_600x900.jpg",
+            "130_library_hero.jpg",
+            "130_header.jpg",
+            "140_header.jpg",
+            "150/library_600x900.jpg",
+            "160/library_capsule.jpg",
+            "160_library_hero.jpg",
+        ] {
+            host.add_file(&format!("C:/Steam/appcache/librarycache/{file}"), "art");
+        }
+        let apps = vec![
+            test_app(100, "Hero First", SteamAppKind::Game, 1, 0),
+            test_app(110, "Header Second", SteamAppKind::Game, 1, 0),
+            test_app(120, "Capsule Third", SteamAppKind::Game, 1, 0),
+            test_app(130, "Flat Hero", SteamAppKind::Game, 1, 0),
+            test_app(140, "Flat Header Only", SteamAppKind::Game, 1, 0),
+            test_app(150, "Poster Fallback", SteamAppKind::Game, 1, 0),
+            test_app(160, "Nested Capsule Beats Flat", SteamAppKind::Game, 1, 0),
+            test_app(170, "No Art", SteamAppKind::Game, 1, 0),
+        ];
+        let (artwork, hero_artwork) = resolve_artwork_maps(&mut host, "C:/Steam", &apps);
+
+        assert_eq!(
+            artwork.get(&100).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/100/library_600x900.jpg")
+        );
+        assert_eq!(
+            hero_artwork.get(&100).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/100/library_hero.jpg")
+        );
+        assert_eq!(
+            hero_artwork.get(&110).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/110/header.jpg")
+        );
+        assert_eq!(
+            hero_artwork.get(&120).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/120/library_capsule.jpg")
+        );
+        assert_eq!(
+            artwork.get(&130).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/130_library_600x900.jpg")
+        );
+        assert_eq!(
+            hero_artwork.get(&130).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/130_library_hero.jpg")
+        );
+        assert_eq!(
+            artwork.get(&140).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/140_header.jpg")
+        );
+        assert_eq!(
+            hero_artwork.get(&140).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/140_header.jpg")
+        );
+        assert_eq!(
+            hero_artwork.get(&150).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/150/library_600x900.jpg")
+        );
+        assert_eq!(
+            hero_artwork.get(&160).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/160/library_capsule.jpg")
+        );
+        assert!(!artwork.contains_key(&170));
+        assert!(!hero_artwork.contains_key(&170));
     }
 
     #[test]
@@ -608,6 +797,10 @@ mod tests {
         assert_eq!(last_played_date(1_700_000_000), "2023-11-14");
         assert_eq!(format_last_played(0), "Never played");
         assert_eq!(format_last_played(1_700_000_000), "Last played 2023-11-14");
+        assert_eq!(format_playtime(0), None);
+        assert_eq!(format_playtime(45).as_deref(), Some("45 min"));
+        assert_eq!(format_playtime(60).as_deref(), Some("1.0 hours"));
+        assert_eq!(format_playtime(2_556).as_deref(), Some("42.6 hours"));
     }
 
     #[test]
@@ -667,6 +860,72 @@ mod tests {
     }
 
     #[test]
+    fn extracts_playtime_from_multiple_accounts_taking_max_and_skipping_bad_files() {
+        let mut host = FakeHost::default();
+        host.add_file(
+            "C:/Steam/userdata/111/config/localconfig.vdf",
+            r#"
+            "UserLocalConfigStore"
+            {
+                "Software"
+                {
+                    "Valve"
+                    {
+                        "Steam"
+                        {
+                            "apps"
+                            {
+                                "1245620" { "Playtime" "2556" "LastPlayed" "1710000000" }
+                                "620" { "Playtime" "30" }
+                                "999" { "Playtime" "500" }
+                            }
+                        }
+                    }
+                }
+            }
+            "#,
+        );
+        host.add_file(
+            "C:/Steam/userdata/222/config/localconfig.vdf",
+            r#"
+            "UserLocalConfigStore"
+            {
+                "Software"
+                {
+                    "Valve"
+                    {
+                        "Steam"
+                        {
+                            "apps"
+                            {
+                                "1245620" { "Playtime" "2400" }
+                                "620" { "Playtime" "45" }
+                                "440" { "Playtime" "0" }
+                            }
+                        }
+                    }
+                }
+            }
+            "#,
+        );
+        host.add_file(
+            "C:/Steam/userdata/333/config/localconfig.vdf",
+            r#""UserLocalConfigStore" { "Software" { "Valve" "#,
+        );
+        host.add_file("C:/Steam/userdata/444/notes.txt", "no localconfig here");
+        let installed: HashSet<u64> = [1_245_620, 620, 440].into_iter().collect();
+
+        let playtimes = load_playtimes(&mut host, "C:/Steam", &installed);
+        assert_eq!(playtimes.get(&1_245_620), Some(&2_556));
+        assert_eq!(playtimes.get(&620), Some(&45));
+        assert_eq!(playtimes.get(&440), Some(&0));
+        assert!(!playtimes.contains_key(&999));
+
+        let mut missing_host = FakeHost::default();
+        assert!(load_playtimes(&mut missing_host, "C:/Steam", &installed).is_empty());
+    }
+
+    #[test]
     fn load_library_reads_all_accessible_libraries_and_skips_denied_ones() {
         let mut host = FakeHost {
             registry: Some(r"C:\Steam".to_string()),
@@ -700,6 +959,14 @@ mod tests {
             "C:/Steam/appcache/librarycache/1245620/library_600x900.jpg",
             "cover",
         );
+        host.add_file(
+            "C:/Steam/appcache/librarycache/1245620/library_hero.jpg",
+            "hero",
+        );
+        host.add_file(
+            "C:/Steam/userdata/111/config/localconfig.vdf",
+            r#""UserLocalConfigStore" { "Software" { "Valve" { "Steam" { "apps" { "1245620" { "Playtime" "2556" } } } } } }"#,
+        );
 
         let snapshot = load_library(&mut host, "", "windows");
         assert_eq!(snapshot.steam_root.as_deref(), Some("C:/Steam"));
@@ -711,6 +978,12 @@ mod tests {
             vec!["E:/LockedLibrary".to_string()]
         );
         assert!(snapshot.artwork.contains_key(&1_245_620));
+        assert_eq!(
+            snapshot.hero_artwork.get(&1_245_620).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/1245620/library_hero.jpg")
+        );
+        assert_eq!(snapshot.playtime_minutes.get(&1_245_620), Some(&2_556));
+        assert!(!snapshot.playtime_minutes.contains_key(&440));
     }
 
     #[test]

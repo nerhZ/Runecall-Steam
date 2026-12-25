@@ -1,6 +1,6 @@
 # Runecall Steam Plugin
 
-A standalone Runecall reference plugin for browsing and launching your local Steam library. It reads Steam's local VDF/ACF files through the Runecall host RPCs, so it needs no network, HTTP, Win32, or async runtime dependencies.
+A standalone Runecall reference plugin for browsing and launching your local Steam library. It reads Steam's local VDF/ACF files and uses Runecall's host HTTP/cache RPCs for optional keyless store enrichment, so it needs no direct network, HTTP, Win32, or async runtime dependencies.
 
 ## Features
 
@@ -9,15 +9,17 @@ A standalone Runecall reference plugin for browsing and launching your local Ste
   - Recently Played (sorted by last played)
   - Largest First (sorted by install size)
   - Tools and Extras (Steamworks Common Redistributables, Proton/Linux runtimes, and soundtracks)
-- **Game actions**: Launch Game (`steam://run/<AppID>`), View Details, Open Store Page, Copy AppID, and Uninstall Game with a destructive confirmation dialog.
-- **Details view**: hero artwork, Markdown summary, AppID, size on disk, last played date, library folder, and store page link.
+- **Game actions**: Launch Game (`steam://run/<AppID>`), View Details, View on Steam Store, Copy AppID, Browse Files, and Uninstall Game with a destructive confirmation dialog.
+- **Rich details view**: wide landscape hero banners (`library_hero.jpg`, `header.jpg`, or `library_capsule.jpg`, falling back to the portrait poster), Markdown description and highlights, Installation section, and a metadata panel with developer, release date, user score, genre/category tags, local play time, store link, size, last played date, library folder, and AppID.
+- **Keyless Steam Store enrichment**: opening a game detail fetches public data from `store.steampowered.com` (app details and review summary, no API key) through Runecall's host HTTP RPC. Results are cached locally for 7 days under `store:v1:<AppID>`, so repeat opens are instant and offline. On a cache miss the detail view opens immediately with local data and fills in progressively; failures are ignored independently and fall back cleanly to local metadata.
+- **Local play time**: reads `userdata/<id>/config/localconfig.vdf` when present, takes the highest `Playtime` value across accounts, and shows it as hours or minutes. Missing or malformed files are skipped.
 - **Automatic root-search sync**: opening the Steam Library scans installed games and calls `host.index_replace` with game entries (excluding tools, redistributables, and soundtracks). Opening `ste ` once populates 0 ms root-search quick launch. This call is best-effort and any failure is logged to stderr without failing the grid.
 - **Sync Steam Library (`sync-library`)**: explicit index refresh command that rebuilds the root-search entries.
 - **Open Steam (`open-steam`)**: brings the Steam client to the front with `steam://open/main` and closes the overlay with a success toast.
 - **Local artwork**: resolves cached Steam artwork from `appcache/librarycache/` in both layouts:
-  - nested `librarycache/<AppID>/library_600x900.jpg`, `library_capsule.jpg`, `header.jpg`
-  - flat `librarycache/<AppID>_library_600x900.jpg`, `librarycache/<AppID>_header.jpg`
-  - falls back to the built-in `game` icon when artwork is missing.
+  - portrait posters: nested `librarycache/<AppID>/library_600x900.jpg`, `library_capsule.jpg`, `header.jpg`; flat `librarycache/<AppID>_library_600x900.jpg`, `librarycache/<AppID>_header.jpg`
+  - wide hero banners: nested `librarycache/<AppID>/library_hero.jpg`, `header.jpg`, `library_capsule.jpg`; flat `librarycache/<AppID>_library_hero.jpg`, `librarycache/<AppID>_header.jpg`; falls back to the portrait poster when no wide banner exists
+  - falls back to the built-in `game` icon when no artwork is available.
 - **Preferences**: `steam_path` directory override used when auto-detection fails.
 - **Plugin icon**: `assets/steam.svg` is declared as the manifest icon and appears in Runecall plugin rows, root search, and view headers. Commands inherit it automatically.
 - **Multi-drive libraries**: games installed in secondary Steam library folders are discovered automatically. Runecall resolves `$STEAM_LIBRARIES` from `<STEAM_DIR>/steamapps/libraryfolders.vdf`, so paths such as `D:\SteamLibrary` stay readable without widening permissions beyond your Steam folders.
@@ -29,7 +31,8 @@ Cargo.toml
 plugin.toml          Runecall manifest (protocol = 1)
 assets/steam.svg     Monochrome Steam plugin icon (24x24 SVG, rasterized by Runecall)
 src/main.rs          Plugin trait implementation, UI builders, end-to-end run_io test
-src/steam.rs         Steam discovery, classification, artwork lookup, formatting
+src/steam.rs         Steam discovery, classification, artwork/hero lookup, playtime, formatting
+src/store.rs         Keyless Steam Store enrichment parsing, HTML cleanup, and 7-day caching
 src/vdf.rs           Pure Rust Valve KeyValues (VDF/ACF) parser
 ```
 
@@ -100,6 +103,7 @@ Manifest permissions:
 
 ```toml
 [permissions]
+network = ["store.steampowered.com"]
 open_uri = ["steam", "https"]
 fs_read = ["$STEAM_DIR", "$STEAM_LIBRARIES"]
 registry_read = ["HKCU\\Software\\Valve\\Steam"]
@@ -113,7 +117,9 @@ Runecall resolves `$STEAM_DIR` for `fs_read` from the `STEAM_DIR` environment va
 - **Secondary libraries on other drives**: paths such as `D:\SteamLibrary` are allowed automatically through `$STEAM_LIBRARIES`. If a library listed in `libraryfolders.vdf` still cannot be read (for example it is missing, detached, or the manifest declares only `$STEAM_DIR`), Runecall denies those reads, the plugin logs the denial to stderr, records the library as skipped, and continues loading games from every readable library. It never fails the whole view because one library is unreadable.
 - **Custom `steam_path` preference**: if the override points somewhere different from the host's resolved `$STEAM_DIR`, reads for that override are denied. The plugin falls back to registry and default detection. To sideload from a custom Steam folder, set the `STEAM_DIR` environment variable for Runecall to match that folder.
 - **Missing or malformed Steam files**: a missing `libraryfolders.vdf` falls back to the main Steam `steamapps` folder; malformed VDF/ACF files are logged to stderr and skipped without crashing.
-- **Missing artwork cache**: every game simply falls back to the built-in `game` icon.
+- **Missing artwork cache**: portraits fall back to the built-in `game` icon; detail views fall back from wide hero banners to the portrait poster and then to no hero image.
+- **Store enrichment and offline use**: the plugin only contacts `store.steampowered.com` when opening a detail view without a fresh cache entry. Requests time out after 5 seconds, failures are independent, malformed or partial responses are ignored, and nothing is cached unless useful data was returned. Cached entries live in Runecall's plugin cache for 7 days (`604800` seconds) and can be replaced by a later successful fetch after expiry.
+- **Play time lookup**: play time comes from `<STEAM_DIR>/userdata/<id>/config/localconfig.vdf` files capped at 4 MiB. Missing, unreadable, oversized, or malformed account files are skipped, and only installed AppIDs are kept, taking the maximum across accounts.
 - **No Steam installation**: the library grid shows an empty state explaining how to configure detection, and `sync-library` replaces the root-search index with zero entries to clear stale results.
 
 ## Diagnostics and protocol

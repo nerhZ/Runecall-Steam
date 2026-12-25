@@ -1,5 +1,6 @@
 //! Minimal pure-Rust parser for Valve KeyValues (VDF/ACF) text files.
 
+use std::collections::HashMap;
 use std::fmt;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -160,6 +161,42 @@ pub fn parse_app_manifest(text: &str) -> Result<AppManifest, AcfError> {
         last_played,
         state_flags,
     })
+}
+
+pub fn parse_playtime_vdf(text: &str) -> Result<HashMap<u64, u64>, VdfError> {
+    let root = parse_vdf(text)?;
+    let mut playtimes = HashMap::new();
+    let Some(store) = root.get_object_ci("UserLocalConfigStore") else {
+        return Ok(playtimes);
+    };
+    let Some(software) = store.get_object_ci("Software") else {
+        return Ok(playtimes);
+    };
+    let Some(valve) = software.get_object_ci("Valve") else {
+        return Ok(playtimes);
+    };
+    let Some(steam) = valve.get_object_ci("Steam") else {
+        return Ok(playtimes);
+    };
+    let Some(apps) = steam.get_object_ci("apps") else {
+        return Ok(playtimes);
+    };
+    for (key, value) in apps.entries() {
+        let Ok(appid) = key.trim().parse::<u64>() else {
+            continue;
+        };
+        let VdfValue::Object(app) = value else {
+            continue;
+        };
+        let Some(minutes) = app
+            .get_str_ci("Playtime")
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+        else {
+            continue;
+        };
+        playtimes.insert(appid, minutes);
+    }
+    Ok(playtimes)
 }
 
 fn is_numeric_key(key: &str) -> bool {
@@ -569,6 +606,48 @@ mod tests {
     fn empty_input_parses_to_empty_object() {
         assert_eq!(parse_vdf(""), Ok(VdfObject::default()));
         assert_eq!(parse_library_folders(""), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn parses_localconfig_playtime_entries() {
+        let text = r#"
+        "UserLocalConfigStore"
+        {
+            "Software"
+            {
+                "Valve"
+                {
+                    "Steam"
+                    {
+                        "apps"
+                        {
+                            "1245620"
+                            {
+                                "LastPlayed" "1710000000"
+                                "Playtime"   "2556"
+                            }
+                            "620" { "playtime" "45" }
+                            "not-an-app" { "Playtime" "10" }
+                            "440" { "Playtime" "oops" }
+                            "999" { "LastPlayed" "1" }
+                        }
+                    }
+                }
+            }
+        }
+        "#;
+        let playtimes = parse_playtime_vdf(text).unwrap();
+        assert_eq!(playtimes.get(&1_245_620), Some(&2_556));
+        assert_eq!(playtimes.get(&620), Some(&45));
+        assert!(!playtimes.contains_key(&440));
+        assert!(!playtimes.contains_key(&999));
+
+        assert!(
+            parse_playtime_vdf(r#""Other" { "Playtime" "10" }"#)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_playtime_vdf(r#""UserLocalConfigStore" { "#).is_err());
     }
 
     #[test]
