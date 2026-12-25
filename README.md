@@ -4,7 +4,7 @@ A standalone Runecall reference plugin for browsing and launching your local Ste
 
 ## Features
 
-- **Steam Library (`ste`)** view: a 4-column portrait grid of installed games with local cover art, install/update badges, client-side 0 ms search, and filter dropdown:
+- **Steam Library (`ste`)** view: an 8-column portrait grid of installed games with local cover art, install/update badges, client-side 0 ms search, and filter dropdown:
   - All Games
   - Recently Played (sorted by last played)
   - Largest First (sorted by install size)
@@ -27,7 +27,7 @@ A standalone Runecall reference plugin for browsing and launching your local Ste
 ```text
 Cargo.toml
 plugin.toml          Runecall manifest (protocol = 1)
-assets/steam.svg     Steam plugin icon (SVG, rasterized by Runecall)
+assets/steam.svg     Monochrome Steam plugin icon (24x24 SVG, rasterized by Runecall)
 src/main.rs          Plugin trait implementation, UI builders, end-to-end run_io test
 src/steam.rs         Steam discovery, classification, artwork lookup, formatting
 src/vdf.rs           Pure Rust Valve KeyValues (VDF/ACF) parser
