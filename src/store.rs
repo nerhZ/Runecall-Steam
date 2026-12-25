@@ -278,8 +278,20 @@ fn strip_html_tags(input: &str) -> String {
     while let Some(tag_start) = rest.find('<') {
         output.push_str(&rest[..tag_start]);
         let after_open = &rest[tag_start + 1..];
-        if let Some(tag_end) = after_open.find('>') {
-            output.push(' ');
+        let first = after_open.chars().next();
+        let is_tag_candidate = match first {
+            Some(ch) if ch.is_ascii_alphabetic() || ch == '!' || ch == '?' => true,
+            Some('/') => after_open[1..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic()),
+            _ => false,
+        };
+        if is_tag_candidate && let Some(tag_end) = find_tag_end(after_open) {
+            let tag_body = &after_open[..tag_end];
+            if html_tag_name(tag_body).as_deref().is_some_and(is_block_tag) {
+                output.push(' ');
+            }
             rest = &after_open[tag_end + 1..];
         } else {
             output.push('<');
@@ -288,6 +300,62 @@ fn strip_html_tags(input: &str) -> String {
     }
     output.push_str(rest);
     output
+}
+
+fn find_tag_end(input: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (index, ch) in input.char_indices() {
+        match quote {
+            Some(active) if ch == active => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '>' => return Some(index),
+            None => {}
+        }
+    }
+    None
+}
+
+fn html_tag_name(tag_body: &str) -> Option<String> {
+    let trimmed = tag_body.trim_start();
+    let trimmed = trimmed.strip_prefix('/').unwrap_or(trimmed).trim_start();
+    let name: String = trimmed
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_ascii_lowercase())
+    }
+}
+
+fn is_block_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "br" | "p"
+            | "div"
+            | "li"
+            | "ul"
+            | "ol"
+            | "tr"
+            | "td"
+            | "th"
+            | "table"
+            | "hr"
+            | "blockquote"
+            | "pre"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+    )
 }
 
 fn decode_html_entities(input: &str) -> String {
@@ -446,6 +514,35 @@ mod tests {
         assert_eq!(
             clean_html_text("plain < text"),
             Some("plain < text".to_string())
+        );
+    }
+
+    #[test]
+    fn html_cleanup_handles_inline_tags_plain_angle_brackets_and_quoted_attributes() {
+        assert_eq!(
+            clean_html_text("<strong>Episode</strong>: One").as_deref(),
+            Some("Episode: One")
+        );
+        assert_eq!(
+            clean_html_text("<p>Hello</p><p>World</p>").as_deref(),
+            Some("Hello World")
+        );
+        assert_eq!(
+            clean_html_text("Use 1 < 2 > 0").as_deref(),
+            Some("Use 1 < 2 > 0")
+        );
+        assert_eq!(
+            clean_html_text("1 < 2 and 3 > 2").as_deref(),
+            Some("1 < 2 and 3 > 2")
+        );
+        assert_eq!(
+            clean_html_text(r#"<a title="a > b">Link</a> text"#).as_deref(),
+            Some("Link text")
+        );
+        assert_eq!(clean_html_text("a </2> b").as_deref(), Some("a </2> b"));
+        assert_eq!(
+            clean_html_text("<strong>Rise</strong> &amp; shine").as_deref(),
+            Some("Rise & shine")
         );
     }
 

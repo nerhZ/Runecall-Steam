@@ -195,17 +195,21 @@ impl Plugin for SteamPlugin {
                 }
                 let loading_frame =
                     RenderFrame::push(build_detail_view(self.snapshot.as_ref(), app, None, true));
-                if let Err(error) = host.emit_render(&loading_frame) {
-                    eprintln!("{PROGRAM_NAME}: failed to emit loading detail view: {error}");
-                }
+                let loading_pushed = match host.emit_render(&loading_frame) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        eprintln!("{PROGRAM_NAME}: failed to emit loading detail view: {error}");
+                        false
+                    }
+                };
                 let enrichment = store::fetch_and_cache(host, appid);
                 let enrichment = enrichment.is_useful().then_some(&enrichment);
-                Ok(RenderFrame::replace(build_detail_view(
+                Ok(final_detail_frame(
+                    loading_pushed,
                     self.snapshot.as_ref(),
                     app,
                     enrichment,
-                    false,
-                )))
+                ))
             }
             "back" => Ok(RenderFrame::pop()),
             _ => Ok(RenderFrame::noop()),
@@ -277,6 +281,20 @@ impl Plugin for SteamPlugin {
     fn shutdown(&mut self, _host: &mut HostClient<'_>) -> Result<(), SdkError> {
         self.snapshot = None;
         Ok(())
+    }
+}
+
+fn final_detail_frame(
+    loading_pushed: bool,
+    snapshot: Option<&LibrarySnapshot>,
+    app: &SteamApp,
+    enrichment: Option<&StoreEnrichment>,
+) -> RenderFrame {
+    let detail = build_detail_view(snapshot, app, enrichment, false);
+    if loading_pushed {
+        RenderFrame::replace(detail)
+    } else {
+        RenderFrame::push(detail)
     }
 }
 
@@ -1899,6 +1917,28 @@ mod tests {
             View::Detail(detail) => detail,
             other => panic!("expected detail view, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn final_detail_frame_pushes_when_loading_emit_failed() {
+        let app = SteamApp {
+            appid: 42,
+            name: "Test Game".to_string(),
+            installdir: "Test Game".to_string(),
+            size_on_disk: 0,
+            last_played: 0,
+            state_flags: 4,
+            kind: crate::steam::SteamAppKind::Game,
+            library_folder: "C:/Steam".to_string(),
+        };
+
+        let pushed = final_detail_frame(false, None, &app, None);
+        assert_eq!(pushed.nav, NavDirective::Push);
+        assert_eq!(detail_view_from_frame(pushed).id, "detail-42");
+
+        let replaced = final_detail_frame(true, None, &app, None);
+        assert_eq!(replaced.nav, NavDirective::Replace);
+        assert_eq!(detail_view_from_frame(replaced).id, "detail-42");
     }
 
     #[test]
