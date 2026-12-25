@@ -3,8 +3,8 @@ name = "Steam"
 version = "0.1.0"
 protocol = 1
 description = "Browse and launch installed Steam games from your local Steam library."
-author = "Runecall"
-homepage = "https://github.com/runecall/runecall-steam"
+author = "Runecall / Nerhz"
+homepage = "https://github.com/nerhZ/Runecall-Steam"
 icon = "assets/steam.svg"
 
 [executable]

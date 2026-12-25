@@ -156,11 +156,20 @@ pub fn join_path(base: &str, child: &str) -> String {
 
 pub fn install_folder(app: &SteamApp) -> String {
     let common = join_path(&join_path(&app.library_folder, "steamapps"), "common");
-    let installdir = app.installdir.trim().trim_matches(['/', '\\']);
-    if installdir.is_empty() {
+    let raw = app.installdir.trim();
+    let normalized = raw.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let invalid = raw.is_empty()
+        || normalized.contains('/')
+        || normalized.contains('\0')
+        || has_drive_prefix
+        || normalized == "."
+        || normalized == "..";
+    if invalid {
         common
     } else {
-        join_path(&common, &installdir.replace('\\', "/"))
+        join_path(&common, &normalized)
     }
 }
 

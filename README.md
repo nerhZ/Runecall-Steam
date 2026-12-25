@@ -1,6 +1,6 @@
 # Runecall Steam Plugin
 
-A standalone [Runecall](https://github.com/runecall/rune-command) plugin for browsing and launching your local Steam library, with a fast 5-column cover grid, a rich game detail view, optional keyless Steam Store enrichment, and automatic root-search indexing.
+A standalone [Runecall](https://github.com/nerhZ/rune-command) plugin for browsing and launching your local Steam library, with a fast 5-column cover grid, a rich game detail view, optional keyless Steam Store enrichment, and automatic root-search indexing.
 
 It talks to Steam's local VDF/ACF files and uses Runecall's host RPCs for filesystem access, store requests, caching, and opening links or folders. The plugin itself needs no direct network, HTTP, Win32, or async runtime dependencies.
 
@@ -73,7 +73,7 @@ The manifest expects:
 2. Add this repository to Runecall's `config.toml`:
 
    ```toml
-   plugin_dev_paths = ["C:/bruh/Git/runecall-steam"]
+   plugin_dev_paths = ["C:/path/to/runecall-steam"]
    ```
 
 3. Restart or reload plugins in Runecall.
@@ -184,7 +184,7 @@ Once the SDK is published, standalone checkouts can switch to a git tag or crate
 
 ```toml
 # Git tag (development / pre-publish)
-runecall-plugin-sdk = { git = "https://github.com/runecall/rune-command", tag = "v0.1.0" }
+runecall-plugin-sdk = { git = "https://github.com/nerhZ/rune-command", branch = "main" }
 
 # crates.io (after v1 stabilizes)
 runecall-plugin-sdk = "0.1"
