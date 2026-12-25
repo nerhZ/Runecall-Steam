@@ -1,0 +1,47 @@
+id = "steam"
+name = "Steam"
+version = "0.1.0"
+protocol = 1
+description = "Browse and launch installed Steam games from your local Steam library."
+author = "Runecall"
+homepage = "https://github.com/runecall/runecall-steam"
+
+[executable]
+windows = "target/release/runecall-steam.exe"
+linux = "target/release/runecall-steam"
+
+[[commands]]
+id = "library"
+title = "Steam Library"
+subtitle = "Browse and launch installed Steam games"
+mode = "view"
+keyword = "ste"
+keywords = ["steam", "games", "play"]
+placeholder = "Search Steam games..."
+
+[[commands]]
+id = "sync-library"
+title = "Sync Steam Library"
+subtitle = "Refresh installed Steam games in root search"
+mode = "index"
+
+[[commands]]
+id = "open-steam"
+title = "Open Steam"
+subtitle = "Bring Steam to the front"
+mode = "no-view"
+keywords = ["steam", "store"]
+
+[[preferences]]
+key = "steam_path"
+title = "Steam Folder Override"
+description = "Optional path to Steam installation if auto-detection fails"
+kind = "directory"
+required = false
+default = ""
+
+[permissions]
+open_uri = ["steam", "https"]
+fs_read = ["$STEAM_DIR"]
+registry_read = ["HKCU\\Software\\Valve\\Steam"]
+clipboard = true

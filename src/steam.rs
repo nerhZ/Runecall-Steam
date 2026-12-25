@@ -1,0 +1,736 @@
+//! Steam library discovery, tool classification, local artwork lookup, and formatting.
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+
+use runecall_plugin_sdk::HostClient;
+use runecall_plugin_sdk::proto::rpc::FsDirEntry;
+
+use crate::vdf;
+
+pub const MAX_VDF_BYTES: usize = 1024 * 1024;
+pub const STEAM_REGISTRY_KEY: &str = "HKCU\\Software\\Valve\\Steam";
+pub const STEAM_REGISTRY_VALUE: &str = "SteamPath";
+pub const REDISTRIBUTABLES_APPID: u64 = 228980;
+
+pub const FILTER_ALL: &str = "all";
+pub const FILTER_RECENT: &str = "recent";
+pub const FILTER_LARGEST: &str = "largest";
+pub const FILTER_TOOLS: &str = "tools";
+
+pub const STATE_UPDATE_REQUIRED: u32 = 0x2;
+pub const STATE_UPDATE_QUEUED: u32 = 0x8;
+
+const NESTED_ARTWORK_CANDIDATES: [&str; 3] =
+    ["library_600x900.jpg", "library_capsule.jpg", "header.jpg"];
+
+pub trait SteamHost {
+    fn read_text(&mut self, path: &str, max_bytes: usize) -> Result<String, String>;
+    fn list_dir(&mut self, path: &str) -> Result<Vec<FsDirEntry>, String>;
+    fn registry_read(&mut self, key: &str, value_name: &str) -> Result<Option<String>, String>;
+}
+
+impl SteamHost for HostClient<'_> {
+    fn read_text(&mut self, path: &str, max_bytes: usize) -> Result<String, String> {
+        HostClient::fs_read_text(self, path, max_bytes).map_err(|error| error.to_string())
+    }
+
+    fn list_dir(&mut self, path: &str) -> Result<Vec<FsDirEntry>, String> {
+        HostClient::fs_list_dir(self, path).map_err(|error| error.to_string())
+    }
+
+    fn registry_read(&mut self, key: &str, value_name: &str) -> Result<Option<String>, String> {
+        HostClient::registry_read(self, key, value_name).map_err(|error| error.to_string())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteamAppKind {
+    Game,
+    Redistributable,
+    Tool,
+    Soundtrack,
+}
+
+impl SteamAppKind {
+    pub fn is_game(self) -> bool {
+        matches!(self, Self::Game)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SteamApp {
+    pub appid: u64,
+    pub name: String,
+    pub installdir: String,
+    pub size_on_disk: u64,
+    pub last_played: u64,
+    pub state_flags: u32,
+    pub kind: SteamAppKind,
+    pub library_folder: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LibrarySnapshot {
+    pub steam_root: Option<String>,
+    pub apps: Vec<SteamApp>,
+    pub artwork: HashMap<u64, String>,
+    pub skipped_libraries: Vec<String>,
+}
+
+pub fn normalize_filter(filter_id: &str) -> &'static str {
+    match filter_id {
+        FILTER_RECENT => FILTER_RECENT,
+        FILTER_LARGEST => FILTER_LARGEST,
+        FILTER_TOOLS => FILTER_TOOLS,
+        _ => FILTER_ALL,
+    }
+}
+
+pub fn classify_app(appid: u64, name: &str) -> SteamAppKind {
+    let lower = name.trim().to_ascii_lowercase();
+    if appid == REDISTRIBUTABLES_APPID || lower == "steamworks common redistributables" {
+        return SteamAppKind::Redistributable;
+    }
+    let is_proton =
+        lower == "proton" || lower.starts_with("proton ") || lower.starts_with("proton-");
+    let is_runtime = lower.starts_with("steam linux runtime") || lower.starts_with("steam runtime");
+    if is_proton || is_runtime {
+        return SteamAppKind::Tool;
+    }
+    if lower.contains("soundtrack") {
+        return SteamAppKind::Soundtrack;
+    }
+    SteamAppKind::Game
+}
+
+pub fn is_update_pending(state_flags: u32) -> bool {
+    state_flags & (STATE_UPDATE_REQUIRED | STATE_UPDATE_QUEUED) != 0
+}
+
+pub fn normalize_path(raw: &str) -> String {
+    let mut path = raw.trim().trim_matches('"').replace('\\', "/");
+    while path.ends_with('/') && path.len() > 1 && !is_drive_root(&path) {
+        path.pop();
+    }
+    path
+}
+
+fn is_drive_root(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
+}
+
+pub fn join_path(base: &str, child: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let child = child.trim_start_matches('/');
+    if base.is_empty() {
+        format!("/{child}")
+    } else {
+        format!("{base}/{child}")
+    }
+}
+
+fn push_candidate(candidates: &mut Vec<String>, raw: &str) {
+    let normalized = normalize_path(raw);
+    if normalized.is_empty() {
+        return;
+    }
+    if candidates
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&normalized))
+    {
+        return;
+    }
+    candidates.push(normalized);
+}
+
+fn root_candidates(
+    host: &mut impl SteamHost,
+    steam_path_pref: &str,
+    platform: &str,
+) -> Vec<String> {
+    let mut candidates = Vec::new();
+    push_candidate(&mut candidates, steam_path_pref);
+    match host.registry_read(STEAM_REGISTRY_KEY, STEAM_REGISTRY_VALUE) {
+        Ok(Some(path)) => push_candidate(&mut candidates, &path),
+        Ok(None) => {}
+        Err(error) => eprintln!("runecall-steam: registry read for SteamPath failed: {error}"),
+    }
+    if platform.eq_ignore_ascii_case("linux") {
+        for fallback in [
+            "$HOME/.local/share/Steam",
+            "$HOME/.steam/steam",
+            "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam",
+        ] {
+            push_candidate(&mut candidates, fallback);
+        }
+    } else {
+        for fallback in [
+            "C:/Program Files (x86)/Steam",
+            "C:/Program Files/Steam",
+            "C:/Steam",
+        ] {
+            push_candidate(&mut candidates, fallback);
+        }
+    }
+    candidates
+}
+
+fn root_is_usable(host: &mut impl SteamHost, root: &str) -> bool {
+    let steamapps = join_path(root, "steamapps");
+    if host.list_dir(&steamapps).is_ok() {
+        return true;
+    }
+    let library_folders = join_path(&steamapps, "libraryfolders.vdf");
+    host.read_text(&library_folders, MAX_VDF_BYTES).is_ok()
+}
+
+pub fn load_library(
+    host: &mut impl SteamHost,
+    steam_path_pref: &str,
+    platform: &str,
+) -> LibrarySnapshot {
+    let candidates = root_candidates(host, steam_path_pref, platform);
+    let root = candidates
+        .into_iter()
+        .find(|candidate| root_is_usable(host, candidate));
+
+    let mut snapshot = LibrarySnapshot::default();
+    let Some(root) = root else {
+        eprintln!("runecall-steam: no readable Steam installation was found");
+        return snapshot;
+    };
+    snapshot.steam_root = Some(root.clone());
+
+    let mut libraries = Vec::new();
+    push_candidate(&mut libraries, &root);
+    let root_steamapps = join_path(&root, "steamapps");
+    let library_folders_path = join_path(&root_steamapps, "libraryfolders.vdf");
+    match host.read_text(&library_folders_path, MAX_VDF_BYTES) {
+        Ok(text) => match vdf::parse_library_folders(&text) {
+            Ok(paths) => {
+                for path in paths {
+                    push_candidate(&mut libraries, &path);
+                }
+            }
+            Err(error) => {
+                eprintln!("runecall-steam: could not parse {library_folders_path}: {error}");
+            }
+        },
+        Err(error) => {
+            eprintln!("runecall-steam: could not read {library_folders_path}: {error}");
+        }
+    }
+
+    let mut apps = Vec::new();
+    let mut seen_appids = HashSet::new();
+    for library in &libraries {
+        let steamapps = join_path(library, "steamapps");
+        let entries = match host.list_dir(&steamapps) {
+            Ok(entries) => entries,
+            Err(error) => {
+                eprintln!("runecall-steam: skipping Steam library {library}: {error}");
+                snapshot.skipped_libraries.push(library.clone());
+                continue;
+            }
+        };
+        for entry in entries {
+            if entry.is_dir {
+                continue;
+            }
+            let lower_name = entry.name.to_ascii_lowercase();
+            if !lower_name.starts_with("appmanifest_") || !lower_name.ends_with(".acf") {
+                continue;
+            }
+            let text = match host.read_text(&entry.path, MAX_VDF_BYTES) {
+                Ok(text) => text,
+                Err(error) => {
+                    eprintln!("runecall-steam: could not read {}: {error}", entry.path);
+                    continue;
+                }
+            };
+            let manifest = match vdf::parse_app_manifest(&text) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    eprintln!(
+                        "runecall-steam: skipping malformed manifest {}: {error}",
+                        entry.path
+                    );
+                    continue;
+                }
+            };
+            if !seen_appids.insert(manifest.appid) {
+                continue;
+            }
+            let kind = classify_app(manifest.appid, &manifest.name);
+            apps.push(SteamApp {
+                appid: manifest.appid,
+                name: manifest.name,
+                installdir: manifest.installdir,
+                size_on_disk: manifest.size_on_disk,
+                last_played: manifest.last_played,
+                state_flags: manifest.state_flags,
+                kind,
+                library_folder: library.clone(),
+            });
+        }
+    }
+
+    apps.sort_by(compare_by_name);
+    snapshot.artwork = resolve_artwork(host, &root, &apps);
+    snapshot.apps = apps;
+    snapshot
+}
+
+pub fn resolve_artwork(
+    host: &mut impl SteamHost,
+    root: &str,
+    apps: &[SteamApp],
+) -> HashMap<u64, String> {
+    let mut artwork = HashMap::new();
+    let cache_dir = join_path(&join_path(root, "appcache"), "librarycache");
+    let Ok(top_entries) = host.list_dir(&cache_dir) else {
+        return artwork;
+    };
+
+    for app in apps {
+        let appid = app.appid.to_string();
+        let mut resolved = None;
+
+        if let Some(dir_entry) = top_entries
+            .iter()
+            .find(|entry| entry.is_dir && entry.name == appid)
+            && let Ok(children) = host.list_dir(&dir_entry.path)
+        {
+            for candidate in NESTED_ARTWORK_CANDIDATES {
+                if let Some(child) = children
+                    .iter()
+                    .find(|entry| !entry.is_dir && entry.name.as_str() == candidate)
+                {
+                    resolved = Some(child.path.clone());
+                    break;
+                }
+            }
+        }
+
+        if resolved.is_none() {
+            let flat_candidates = [
+                format!("{appid}_library_600x900.jpg"),
+                format!("{appid}_header.jpg"),
+            ];
+            for candidate in &flat_candidates {
+                if let Some(entry) = top_entries
+                    .iter()
+                    .find(|entry| !entry.is_dir && entry.name.as_str() == candidate.as_str())
+                {
+                    resolved = Some(entry.path.clone());
+                    break;
+                }
+            }
+        }
+
+        if let Some(path) = resolved {
+            artwork.insert(app.appid, path);
+        }
+    }
+
+    artwork
+}
+
+pub fn apps_for_filter<'a>(apps: &'a [SteamApp], filter_id: &str) -> Vec<&'a SteamApp> {
+    let filter = normalize_filter(filter_id);
+    let mut selected: Vec<&SteamApp> = apps
+        .iter()
+        .filter(|app| {
+            if filter == FILTER_TOOLS {
+                !app.kind.is_game()
+            } else {
+                app.kind.is_game()
+            }
+        })
+        .collect();
+    match filter {
+        FILTER_RECENT => selected.sort_by(|a, b| {
+            b.last_played
+                .cmp(&a.last_played)
+                .then_with(|| compare_by_name(a, b))
+        }),
+        FILTER_LARGEST => selected.sort_by(|a, b| {
+            b.size_on_disk
+                .cmp(&a.size_on_disk)
+                .then_with(|| compare_by_name(a, b))
+        }),
+        _ => selected.sort_by(|a, b| compare_by_name(a, b)),
+    }
+    selected
+}
+
+fn compare_by_name(a: &SteamApp, b: &SteamApp) -> Ordering {
+    a.name
+        .to_ascii_lowercase()
+        .cmp(&b.name.to_ascii_lowercase())
+        .then_with(|| a.appid.cmp(&b.appid))
+}
+
+pub fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let units = ["KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit_index = 0;
+    while value >= 1024.0 && unit_index < units.len() - 1 {
+        value /= 1024.0;
+        unit_index += 1;
+    }
+    let unit = units[unit_index];
+    if value >= 100.0 {
+        format!("{value:.0} {unit}")
+    } else {
+        format!("{value:.1} {unit}")
+    }
+}
+
+pub fn unix_to_utc_date(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year_base = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = year_base + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+pub fn last_played_date(last_played: u64) -> String {
+    if last_played == 0 {
+        "Never played".to_string()
+    } else {
+        unix_to_utc_date(last_played)
+    }
+}
+
+pub fn format_last_played(last_played: u64) -> String {
+    if last_played == 0 {
+        "Never played".to_string()
+    } else {
+        format!("Last played {}", unix_to_utc_date(last_played))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct FakeHost {
+        files: BTreeMap<String, String>,
+        registry: Option<String>,
+        denied_prefixes: Vec<String>,
+    }
+
+    impl FakeHost {
+        fn add_file(&mut self, path: &str, content: &str) {
+            self.files.insert(path.to_string(), content.to_string());
+        }
+
+        fn denied(&self, path: &str) -> bool {
+            self.denied_prefixes
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+        }
+    }
+
+    impl SteamHost for FakeHost {
+        fn read_text(&mut self, path: &str, _max_bytes: usize) -> Result<String, String> {
+            if self.denied(path) {
+                return Err(format!("permission denied: {path}"));
+            }
+            self.files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| format!("file not found: {path}"))
+        }
+
+        fn list_dir(&mut self, path: &str) -> Result<Vec<FsDirEntry>, String> {
+            if self.denied(path) {
+                return Err(format!("permission denied: {path}"));
+            }
+            let prefix = format!("{}/", path.trim_end_matches('/'));
+            let mut seen: BTreeMap<String, bool> = BTreeMap::new();
+            for file_path in self.files.keys() {
+                let Some(rest) = file_path.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if rest.is_empty() {
+                    continue;
+                }
+                let (name, is_dir) = match rest.split_once('/') {
+                    Some((head, _)) => (head, true),
+                    None => (rest, false),
+                };
+                seen.entry(name.to_string()).or_insert(is_dir);
+            }
+            if seen.is_empty() {
+                return Err(format!("directory not found: {path}"));
+            }
+            Ok(seen
+                .into_iter()
+                .map(|(name, is_dir)| FsDirEntry {
+                    path: format!("{prefix}{name}"),
+                    name,
+                    is_dir,
+                })
+                .collect())
+        }
+
+        fn registry_read(
+            &mut self,
+            _key: &str,
+            _value_name: &str,
+        ) -> Result<Option<String>, String> {
+            Ok(self.registry.clone())
+        }
+    }
+
+    fn test_app(
+        appid: u64,
+        name: &str,
+        kind: SteamAppKind,
+        size_gib: u64,
+        last_played: u64,
+    ) -> SteamApp {
+        SteamApp {
+            appid,
+            name: name.to_string(),
+            installdir: name.to_string(),
+            size_on_disk: size_gib * 1024_u64.pow(3),
+            last_played,
+            state_flags: 4,
+            kind,
+            library_folder: "C:/Steam".to_string(),
+        }
+    }
+
+    #[test]
+    fn resolves_nested_and_flat_librarycache_artwork() {
+        let mut host = FakeHost::default();
+        host.add_file(
+            "C:/Steam/appcache/librarycache/1245620/library_600x900.jpg",
+            "nested-cover",
+        );
+        host.add_file(
+            "C:/Steam/appcache/librarycache/1245620/header.jpg",
+            "nested-header",
+        );
+        host.add_file(
+            "C:/Steam/appcache/librarycache/440_header.jpg",
+            "flat-header",
+        );
+        host.add_file(
+            "C:/Steam/appcache/librarycache/440_library_600x900.jpg",
+            "flat-cover",
+        );
+
+        let apps = vec![
+            test_app(1_245_620, "Elden Ring", SteamAppKind::Game, 70, 0),
+            test_app(440, "Team Fortress 2", SteamAppKind::Game, 24, 0),
+            test_app(620, "Portal 2", SteamAppKind::Game, 30, 0),
+        ];
+        let artwork = resolve_artwork(&mut host, "C:/Steam", &apps);
+
+        assert_eq!(
+            artwork.get(&1_245_620).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/1245620/library_600x900.jpg")
+        );
+        assert_eq!(
+            artwork.get(&440).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/440_library_600x900.jpg")
+        );
+        assert!(!artwork.contains_key(&620));
+    }
+
+    #[test]
+    fn artwork_uses_secondary_candidates_and_tolerates_missing_cache() {
+        let mut host = FakeHost::default();
+        host.add_file(
+            "C:/Steam/appcache/librarycache/100/library_capsule.jpg",
+            "capsule",
+        );
+        host.add_file(
+            "C:/Steam/appcache/librarycache/200_header.jpg",
+            "flat-header",
+        );
+        let apps = vec![
+            test_app(100, "Capsule Only", SteamAppKind::Game, 1, 0),
+            test_app(200, "Flat Header Only", SteamAppKind::Game, 1, 0),
+            test_app(300, "No Art", SteamAppKind::Game, 1, 0),
+        ];
+        let artwork = resolve_artwork(&mut host, "C:/Steam", &apps);
+        assert_eq!(
+            artwork.get(&100).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/100/library_capsule.jpg")
+        );
+        assert_eq!(
+            artwork.get(&200).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/200_header.jpg")
+        );
+        assert!(!artwork.contains_key(&300));
+
+        let mut empty_host = FakeHost::default();
+        assert!(resolve_artwork(&mut empty_host, "C:/Steam", &apps).is_empty());
+    }
+
+    #[test]
+    fn formats_sizes_and_dates() {
+        let gib = 1024_u64.pow(3);
+        let mib = 1024_u64.pow(2);
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1024), "1.0 KB");
+        assert_eq!(format_size(612 * mib), "612 MB");
+        assert_eq!(format_size(gib * 482 / 10), "48.2 GB");
+        assert_eq!(format_size(70 * gib), "70.0 GB");
+
+        assert_eq!(unix_to_utc_date(0), "1970-01-01");
+        assert_eq!(unix_to_utc_date(86_400), "1970-01-02");
+        assert_eq!(unix_to_utc_date(951_782_400), "2000-02-29");
+        assert_eq!(unix_to_utc_date(1_700_000_000), "2023-11-14");
+        assert_eq!(unix_to_utc_date(1_710_000_000), "2024-03-09");
+        assert_eq!(last_played_date(0), "Never played");
+        assert_eq!(last_played_date(1_700_000_000), "2023-11-14");
+        assert_eq!(format_last_played(0), "Never played");
+        assert_eq!(format_last_played(1_700_000_000), "Last played 2023-11-14");
+    }
+
+    #[test]
+    fn classifies_redistributables_runtimes_and_soundtracks() {
+        assert_eq!(
+            classify_app(REDISTRIBUTABLES_APPID, "Anything"),
+            SteamAppKind::Redistributable
+        );
+        assert_eq!(
+            classify_app(1, "Steamworks Common Redistributables"),
+            SteamAppKind::Redistributable
+        );
+        assert_eq!(
+            classify_app(2_805_730, "Proton 9.0 (Beta)"),
+            SteamAppKind::Tool
+        );
+        assert_eq!(classify_app(1, "Proton"), SteamAppKind::Tool);
+        assert_eq!(
+            classify_app(1, "Steam Linux Runtime 3.0 (sniper)"),
+            SteamAppKind::Tool
+        );
+        assert_eq!(classify_app(1, "Steam Runtime"), SteamAppKind::Tool);
+        assert_eq!(
+            classify_app(1, "Hades Soundtrack"),
+            SteamAppKind::Soundtrack
+        );
+        assert_eq!(classify_app(1, "Hades"), SteamAppKind::Game);
+
+        assert!(!is_update_pending(0));
+        assert!(!is_update_pending(4));
+        assert!(is_update_pending(6));
+        assert!(is_update_pending(12));
+    }
+
+    #[test]
+    fn filters_and_sorts_games_and_tools() {
+        let apps = vec![
+            test_app(1, "Alpha", SteamAppKind::Game, 10, 300),
+            test_app(2, "Beta", SteamAppKind::Game, 50, 100),
+            test_app(3, "Gamma", SteamAppKind::Game, 20, 200),
+            test_app(4, "Proton Experimental", SteamAppKind::Tool, 1, 0),
+            test_app(5, "Some Soundtrack", SteamAppKind::Soundtrack, 1, 0),
+            test_app(6, "Common Redist", SteamAppKind::Redistributable, 1, 0),
+        ];
+
+        let names = |filter: &str| -> Vec<u64> {
+            apps_for_filter(&apps, filter)
+                .into_iter()
+                .map(|app| app.appid)
+                .collect()
+        };
+        assert_eq!(names(FILTER_ALL), vec![1, 2, 3]);
+        assert_eq!(names(FILTER_RECENT), vec![1, 3, 2]);
+        assert_eq!(names(FILTER_LARGEST), vec![2, 3, 1]);
+        assert_eq!(names(FILTER_TOOLS), vec![6, 4, 5]);
+        assert_eq!(names("unknown"), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn load_library_reads_all_accessible_libraries_and_skips_denied_ones() {
+        let mut host = FakeHost {
+            registry: Some(r"C:\Steam".to_string()),
+            ..FakeHost::default()
+        };
+        host.add_file(
+            "C:/Steam/steamapps/libraryfolders.vdf",
+            r#"
+            "libraryfolders"
+            {
+                "0" { "path" "C:\\Steam" }
+                "1" { "path" "D:\\SteamLibrary" }
+                "2" { "path" "E:\\LockedLibrary" }
+            }
+            "#,
+        );
+        host.add_file(
+            "C:/Steam/steamapps/appmanifest_440.acf",
+            r#""AppState" { "appid" "440" "name" "Team Fortress 2" "SizeOnDisk" "25769803776" "LastPlayed" "1700000000" "StateFlags" "4" }"#,
+        );
+        host.add_file(
+            "D:/SteamLibrary/steamapps/appmanifest_1245620.acf",
+            r#""AppState" { "appid" "1245620" "name" "ELDEN RING" "SizeOnDisk" "75161927680" "LastPlayed" "1710000000" "StateFlags" "4" }"#,
+        );
+        host.add_file(
+            "E:/LockedLibrary/steamapps/appmanifest_999.acf",
+            r#""AppState" { "appid" "999" "name" "Hidden Game" }"#,
+        );
+        host.denied_prefixes.push("E:/LockedLibrary".to_string());
+        host.add_file(
+            "C:/Steam/appcache/librarycache/1245620/library_600x900.jpg",
+            "cover",
+        );
+
+        let snapshot = load_library(&mut host, "", "windows");
+        assert_eq!(snapshot.steam_root.as_deref(), Some("C:/Steam"));
+        let names: Vec<&str> = snapshot.apps.iter().map(|app| app.name.as_str()).collect();
+        assert_eq!(names, vec!["ELDEN RING", "Team Fortress 2"]);
+        assert_eq!(snapshot.apps[0].library_folder.as_str(), "D:/SteamLibrary");
+        assert_eq!(
+            snapshot.skipped_libraries,
+            vec!["E:/LockedLibrary".to_string()]
+        );
+        assert!(snapshot.artwork.contains_key(&1_245_620));
+    }
+
+    #[test]
+    fn steam_path_preference_is_tried_before_registry() {
+        let mut host = FakeHost {
+            registry: Some("C:/RegistrySteam".to_string()),
+            ..FakeHost::default()
+        };
+        host.add_file(
+            "C:/RegistrySteam/steamapps/appmanifest_1.acf",
+            r#""AppState" { "appid" "1" "name" "Registry Game" }"#,
+        );
+        host.add_file(
+            "D:/PrefSteam/steamapps/appmanifest_2.acf",
+            r#""AppState" { "appid" "2" "name" "Preference Game" }"#,
+        );
+
+        let snapshot = load_library(&mut host, r"D:\PrefSteam", "windows");
+        assert_eq!(snapshot.steam_root.as_deref(), Some("D:/PrefSteam"));
+        assert_eq!(snapshot.apps.len(), 1);
+        assert_eq!(snapshot.apps[0].name, "Preference Game");
+    }
+}
