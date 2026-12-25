@@ -16,9 +16,11 @@ A standalone Runecall reference plugin for browsing and launching your local Ste
 - **Automatic root-search sync**: opening the Steam Library scans installed games and calls `host.index_replace` with game entries (excluding tools, redistributables, and soundtracks). Opening `ste ` once populates 0 ms root-search quick launch. This call is best-effort and any failure is logged to stderr without failing the grid.
 - **Sync Steam Library (`sync-library`)**: explicit index refresh command that rebuilds the root-search entries.
 - **Open Steam (`open-steam`)**: brings the Steam client to the front with `steam://open/main` and closes the overlay with a success toast.
-- **Local artwork**: resolves cached Steam artwork from `appcache/librarycache/` in both layouts:
-  - portrait posters: nested `librarycache/<AppID>/library_600x900.jpg`, `library_capsule.jpg`, `header.jpg`; flat `librarycache/<AppID>_library_600x900.jpg`, `librarycache/<AppID>_header.jpg`
-  - wide hero banners: nested `librarycache/<AppID>/library_hero.jpg`, `header.jpg`, `library_capsule.jpg`; flat `librarycache/<AppID>_library_hero.jpg`, `librarycache/<AppID>_header.jpg`; falls back to the portrait poster when no wide banner exists
+- **Local artwork**: resolves cached Steam artwork from `appcache/librarycache/` in direct, hashed, and flat layouts:
+  - hashed layout: `librarycache/<AppID>/<hash>/` subdirectories (one level deep) are scanned alongside direct children of `librarycache/<AppID>/`; direct children win when the same filename exists in both places, filenames match case-insensitively, and `library_hero_blur.jpg` is ignored
+  - portrait posters: `library_600x900.jpg` > `library_600x900_2x.jpg` > `library_capsule.jpg` > `library_capsule_2x.jpg` > `header.jpg` > `library_header.jpg`
+  - wide hero banners: `library_hero.jpg` > `library_hero_2x.jpg` > `header.jpg` > `library_header.jpg` > `library_capsule.jpg` > `library_capsule_2x.jpg`; falls back to the portrait poster when no wide banner exists
+  - flat fallbacks: `librarycache/<AppID>_library_600x900.jpg`, `<AppID>_library_capsule.jpg`, `<AppID>_library_hero.jpg`, `<AppID>_header.jpg`
   - falls back to the built-in `game` icon when no artwork is available.
 - **Preferences**: `steam_path` directory override used when auto-detection fails.
 - **Plugin icon**: `assets/steam.svg` is declared as the manifest icon and appears in Runecall plugin rows, root search, and view headers. Commands inherit it automatically.

@@ -22,9 +22,23 @@ pub const FILTER_TOOLS: &str = "tools";
 pub const STATE_UPDATE_REQUIRED: u32 = 0x2;
 pub const STATE_UPDATE_QUEUED: u32 = 0x8;
 
-const POSTER_NESTED_CANDIDATES: [&str; 3] =
-    ["library_600x900.jpg", "library_capsule.jpg", "header.jpg"];
-const HERO_NESTED_CANDIDATES: [&str; 3] = ["library_hero.jpg", "header.jpg", "library_capsule.jpg"];
+const POSTER_ARTWORK_CANDIDATES: [&str; 6] = [
+    "library_600x900.jpg",
+    "library_600x900_2x.jpg",
+    "library_capsule.jpg",
+    "library_capsule_2x.jpg",
+    "header.jpg",
+    "library_header.jpg",
+];
+const HERO_ARTWORK_CANDIDATES: [&str; 6] = [
+    "library_hero.jpg",
+    "library_hero_2x.jpg",
+    "header.jpg",
+    "library_header.jpg",
+    "library_capsule.jpg",
+    "library_capsule_2x.jpg",
+];
+const EXCLUDED_ARTWORK_CANDIDATES: [&str; 1] = ["library_hero_blur.jpg"];
 
 pub trait SteamHost {
     fn read_text(&mut self, path: &str, max_bytes: usize) -> Result<String, String>;
@@ -311,22 +325,23 @@ pub fn resolve_artwork_maps(
 
     for app in apps {
         let appid = app.appid.to_string();
-        let nested_children = top_entries
+        let app_artwork = top_entries
             .iter()
             .find(|entry| entry.is_dir && entry.name == appid)
-            .and_then(|entry| host.list_dir(&entry.path).ok());
-        let nested = nested_children.as_deref();
+            .map(|entry| collect_app_artwork_entries(host, &entry.path))
+            .unwrap_or_default();
 
-        let poster = pick_nested_artwork(nested, &POSTER_NESTED_CANDIDATES).or_else(|| {
+        let poster = pick_artwork(&app_artwork, &POSTER_ARTWORK_CANDIDATES).or_else(|| {
             pick_flat_artwork(
                 &top_entries,
                 &[
                     format!("{appid}_library_600x900.jpg"),
+                    format!("{appid}_library_capsule.jpg"),
                     format!("{appid}_header.jpg"),
                 ],
             )
         });
-        let hero = pick_nested_artwork(nested, &HERO_NESTED_CANDIDATES)
+        let hero = pick_artwork(&app_artwork, &HERO_ARTWORK_CANDIDATES)
             .or_else(|| {
                 pick_flat_artwork(
                     &top_entries,
@@ -349,12 +364,43 @@ pub fn resolve_artwork_maps(
     (artwork, hero_artwork)
 }
 
-fn pick_nested_artwork(entries: Option<&[FsDirEntry]>, candidates: &[&str]) -> Option<String> {
-    let entries = entries?;
+fn collect_app_artwork_entries(host: &mut impl SteamHost, app_dir: &str) -> Vec<FsDirEntry> {
+    let Ok(direct_entries) = host.list_dir(app_dir) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    let mut subdirectories = Vec::new();
+    for entry in direct_entries {
+        if entry.is_dir {
+            subdirectories.push(entry);
+        } else if !is_excluded_artwork(&entry.name) {
+            files.push(entry);
+        }
+    }
+    for subdirectory in subdirectories {
+        let Ok(children) = host.list_dir(&subdirectory.path) else {
+            continue;
+        };
+        for child in children {
+            if !child.is_dir && !is_excluded_artwork(&child.name) {
+                files.push(child);
+            }
+        }
+    }
+    files
+}
+
+fn is_excluded_artwork(name: &str) -> bool {
+    EXCLUDED_ARTWORK_CANDIDATES
+        .iter()
+        .any(|excluded| name.eq_ignore_ascii_case(excluded))
+}
+
+fn pick_artwork(entries: &[FsDirEntry], candidates: &[&str]) -> Option<String> {
     for candidate in candidates {
         if let Some(entry) = entries
             .iter()
-            .find(|entry| !entry.is_dir && entry.name.as_str() == *candidate)
+            .find(|entry| !entry.is_dir && entry.name.eq_ignore_ascii_case(candidate))
         {
             return Some(entry.path.clone());
         }
@@ -366,7 +412,7 @@ fn pick_flat_artwork(entries: &[FsDirEntry], candidates: &[String]) -> Option<St
     for candidate in candidates {
         if let Some(entry) = entries
             .iter()
-            .find(|entry| !entry.is_dir && entry.name.as_str() == candidate.as_str())
+            .find(|entry| !entry.is_dir && entry.name.eq_ignore_ascii_case(candidate.as_str()))
         {
             return Some(entry.path.clone());
         }
@@ -775,6 +821,146 @@ mod tests {
         );
         assert!(!artwork.contains_key(&170));
         assert!(!hero_artwork.contains_key(&170));
+    }
+
+    #[test]
+    fn resolves_hashed_librarycache_artwork_and_ignores_blur() {
+        let mut host = FakeHost::default();
+        let base = "C:/Steam/appcache/librarycache";
+        host.add_file(
+            &format!("{base}/3056840/0d4cd1f1afd4e6e99fe65032cac4629204be1c44/library_capsule.jpg"),
+            "capsule",
+        );
+        host.add_file(
+            &format!("{base}/3056840/a0eabef08f3856c05d41309b52c279690276f29a/library_hero.jpg"),
+            "hero",
+        );
+        host.add_file(
+            &format!(
+                "{base}/3056840/a0eabef08f3856c05d41309b52c279690276f29a/library_hero_blur.jpg"
+            ),
+            "blurred",
+        );
+        host.add_file(
+            &format!("{base}/3056840/d4dca2d43f04cd9c6d576eaf2dceb35ad69eb812/library_header.jpg"),
+            "header",
+        );
+        host.add_file(
+            &format!(
+                "{base}/3056841/1111111111111111111111111111111111111111/library_600x900_2x.jpg"
+            ),
+            "poster-2x",
+        );
+        host.add_file(
+            &format!("{base}/3056841/2222222222222222222222222222222222222222/library_hero_2x.jpg"),
+            "hero-2x",
+        );
+        host.add_file(
+            &format!(
+                "{base}/3056841/2222222222222222222222222222222222222222/library_hero_blur.jpg"
+            ),
+            "blurred",
+        );
+
+        let apps = vec![
+            test_app(3_056_840, "Hash Layout", SteamAppKind::Game, 1, 0),
+            test_app(3_056_841, "Hash 2x Layout", SteamAppKind::Game, 1, 0),
+        ];
+        let (artwork, hero_artwork) = resolve_artwork_maps(&mut host, "C:/Steam", &apps);
+
+        assert_eq!(
+            artwork.get(&3_056_840).map(String::as_str),
+            Some(
+                "C:/Steam/appcache/librarycache/3056840/0d4cd1f1afd4e6e99fe65032cac4629204be1c44/library_capsule.jpg"
+            )
+        );
+        assert_eq!(
+            hero_artwork.get(&3_056_840).map(String::as_str),
+            Some(
+                "C:/Steam/appcache/librarycache/3056840/a0eabef08f3856c05d41309b52c279690276f29a/library_hero.jpg"
+            )
+        );
+        assert_eq!(
+            artwork.get(&3_056_841).map(String::as_str),
+            Some(
+                "C:/Steam/appcache/librarycache/3056841/1111111111111111111111111111111111111111/library_600x900_2x.jpg"
+            )
+        );
+        assert_eq!(
+            hero_artwork.get(&3_056_841).map(String::as_str),
+            Some(
+                "C:/Steam/appcache/librarycache/3056841/2222222222222222222222222222222222222222/library_hero_2x.jpg"
+            )
+        );
+        assert!(
+            hero_artwork
+                .values()
+                .all(|path| !path.to_ascii_lowercase().contains("library_hero_blur"))
+        );
+    }
+
+    #[test]
+    fn direct_librarycache_artwork_wins_over_hashed_duplicate() {
+        let mut host = FakeHost::default();
+        let base = "C:/Steam/appcache/librarycache";
+        host.add_file(&format!("{base}/4000/library_600x900.jpg"), "direct-poster");
+        host.add_file(
+            &format!("{base}/4000/hash123/library_600x900.jpg"),
+            "nested-poster",
+        );
+        host.add_file(&format!("{base}/4000/library_hero.jpg"), "direct-hero");
+        host.add_file(
+            &format!("{base}/4000/hash123/library_hero.jpg"),
+            "nested-hero",
+        );
+        let apps = vec![test_app(4000, "Direct Wins", SteamAppKind::Game, 1, 0)];
+        let (artwork, hero_artwork) = resolve_artwork_maps(&mut host, "C:/Steam", &apps);
+
+        assert_eq!(
+            artwork.get(&4000).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/4000/library_600x900.jpg")
+        );
+        assert_eq!(
+            hero_artwork.get(&4000).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/4000/library_hero.jpg")
+        );
+    }
+
+    #[test]
+    fn library_header_is_fallback_and_matching_is_case_insensitive() {
+        let mut host = FakeHost::default();
+        let base = "C:/Steam/appcache/librarycache";
+        host.add_file(
+            &format!("{base}/5000/abcdef/LIBRARY_HEADER.JPG"),
+            "header-fallback",
+        );
+        host.add_file(
+            &format!("{base}/5000/abcdef/Library_Hero_Blur.JPG"),
+            "blurred",
+        );
+        host.add_file(&format!("{base}/5100_library_capsule.jpg"), "flat-capsule");
+        let apps = vec![
+            test_app(5000, "Library Header Fallback", SteamAppKind::Game, 1, 0),
+            test_app(5100, "Flat Capsule Fallback", SteamAppKind::Game, 1, 0),
+        ];
+        let (artwork, hero_artwork) = resolve_artwork_maps(&mut host, "C:/Steam", &apps);
+
+        assert_eq!(
+            artwork.get(&5000).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/5000/abcdef/LIBRARY_HEADER.JPG")
+        );
+        assert_eq!(
+            hero_artwork.get(&5000).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/5000/abcdef/LIBRARY_HEADER.JPG")
+        );
+        assert_eq!(
+            artwork.get(&5100).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/5100_library_capsule.jpg")
+        );
+        assert_eq!(
+            hero_artwork.get(&5100).map(String::as_str),
+            Some("C:/Steam/appcache/librarycache/5100_library_capsule.jpg")
+        );
     }
 
     #[test]
