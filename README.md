@@ -4,7 +4,7 @@ A standalone Runecall reference plugin for browsing and launching your local Ste
 
 ## Features
 
-- **Steam Library (`ste`)** view: a 6-column portrait grid of installed games with local cover art, install/update badges, client-side 0 ms search, and filter dropdown:
+- **Steam Library (`ste`)** view: a 5-column portrait grid of installed games with local cover art, install/update badges, client-side 0 ms search, and filter dropdown:
   - All Games
   - Recently Played (sorted by last played)
   - Largest First (sorted by install size)

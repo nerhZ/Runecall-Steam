@@ -51,7 +51,7 @@ impl SteamPlugin {
 
         let mut view = GridView::new("library", "Steam Library")
             .placeholder("Search Steam games...")
-            .columns(6)
+            .columns(5)
             .aspect(GridAspect::Portrait2x3)
             .fit(ImageFit::Cover)
             .client_filtering(true)
@@ -1470,7 +1470,7 @@ mod tests {
         let grid = expect_grid(library_frame);
         assert_eq!(grid.id, "library");
         assert_eq!(grid.title, "Steam Library");
-        assert_eq!(grid.columns, 6);
+        assert_eq!(grid.columns, 5);
         assert_eq!(grid.aspect, GridAspect::Portrait2x3);
         assert_eq!(grid.fit, ImageFit::Cover);
         assert!(grid.client_filtering);
