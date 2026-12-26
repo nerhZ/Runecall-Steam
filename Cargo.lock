@@ -35,6 +35,7 @@ dependencies = [
 [[package]]
 name = "runecall-plugin-proto"
 version = "0.1.0"
+source = "git+https://github.com/nerhZ/Runecall.git?tag=v0.14.0#6fecc9ccc022f4c55bb19fef75308d1e42b44ea8"
 dependencies = [
  "serde",
  "serde_json",
@@ -43,6 +44,7 @@ dependencies = [
 [[package]]
 name = "runecall-plugin-sdk"
 version = "0.1.0"
+source = "git+https://github.com/nerhZ/Runecall.git?tag=v0.14.0#6fecc9ccc022f4c55bb19fef75308d1e42b44ea8"
 dependencies = [
  "runecall-plugin-proto",
  "serde",
