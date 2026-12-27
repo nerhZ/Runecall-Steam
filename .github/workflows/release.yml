@@ -6,12 +6,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to upload assets to (defaults to the current ref name)"
-        required: false
+        description: "Semver release tag starting with v (for example v0.1.0)"
+        required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  # Update BIN_NAME when renaming the package in Cargo.toml.
+  BIN_NAME: runecall-steam
 
 jobs:
   build:
@@ -55,12 +59,16 @@ jobs:
         shell: pwsh
         run: |
           $stage = "release-stage"
-          $zip = "runecall-steam-${{ matrix.platform_key }}.zip"
-          New-Item -ItemType Directory -Force -Path "$stage\assets" | Out-Null
-          Copy-Item "target\${{ matrix.rust_target }}\release\runecall-steam.exe" "$stage\runecall-steam.exe"
-          Copy-Item "assets\steam.svg" "$stage\assets\steam.svg"
+          $bin = $env:BIN_NAME
+          $zip = "$bin-${{ matrix.platform_key }}.zip"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\${{ matrix.rust_target }}\release\$bin.exe" "$stage\$bin.exe"
+          if ((Test-Path "assets") -and ((Get-ChildItem "assets" -Force | Measure-Object).Count -gt 0)) {
+            Copy-Item "assets" "$stage\assets" -Recurse
+          }
           $toml = Get-Content "plugin.toml" -Raw
-          $toml = $toml.Replace('windows = "target/release/runecall-steam.exe"', 'windows = "runecall-steam.exe"').Replace('linux = "target/release/runecall-steam"', 'linux = "runecall-steam"')
+          $toml = $toml.Replace("windows = `"target/release/$bin.exe`"", "windows = `"$bin.exe`"")
+          $toml = $toml.Replace("linux = `"target/release/$bin`"", "linux = `"$bin`"")
           Set-Content -Path "$stage\plugin.toml" -Value $toml -NoNewline
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
 
@@ -69,23 +77,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          command -v zip >/dev/null 2>&1 || sudo apt-get update && sudo apt-get install -y --no-install-recommends zip
+          command -v zip >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends zip)
           STAGE="release-stage"
-          ZIP="runecall-steam-${{ matrix.platform_key }}.zip"
-          mkdir -p "${STAGE}/assets"
-          cp "target/${{ matrix.rust_target }}/release/runecall-steam" "${STAGE}/runecall-steam"
-          chmod +x "${STAGE}/runecall-steam"
-          cp "assets/steam.svg" "${STAGE}/assets/steam.svg"
-          sed -e 's|windows = "target/release/runecall-steam.exe"|windows = "runecall-steam.exe"|' \
-              -e 's|linux = "target/release/runecall-steam"|linux = "runecall-steam"|' \
-              plugin.toml > "${STAGE}/plugin.toml"
+          ZIP="${BIN_NAME}-${{ matrix.platform_key }}.zip"
+          mkdir -p "${STAGE}"
+          cp "target/${{ matrix.rust_target }}/release/${BIN_NAME}" "${STAGE}/${BIN_NAME}"
+          chmod +x "${STAGE}/${BIN_NAME}"
+          if [ -d "assets" ] && [ -n "$(ls -A assets)" ]; then
+            cp -r assets "${STAGE}/assets"
+          fi
+          python3 -c '
+          import os
+          bin_name = os.environ["BIN_NAME"]
+          with open("plugin.toml", "r", encoding="utf-8") as f:
+              text = f.read()
+          text = text.replace(f"windows = \"target/release/{bin_name}.exe\"", f"windows = \"{bin_name}.exe\"")
+          text = text.replace(f"linux = \"target/release/{bin_name}\"", f"linux = \"{bin_name}\"")
+          with open(os.path.join("release-stage", "plugin.toml"), "w", encoding="utf-8", newline="") as f:
+              f.write(text)
+          '
           (cd "${STAGE}" && zip -r "../${ZIP}" .)
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: runecall-steam-${{ matrix.platform_key }}
-          path: runecall-steam-${{ matrix.platform_key }}.zip
+          name: ${{ env.BIN_NAME }}-${{ matrix.platform_key }}
+          path: ${{ env.BIN_NAME }}-${{ matrix.platform_key }}.zip
 
   publish:
     name: Publish release assets
@@ -99,31 +116,60 @@ jobs:
           path: release
           merge-multiple: true
 
-      - name: Print checksums and sizes
+      - name: Validate tag and print checksums
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
-          echo "### Release artifacts" >> "$GITHUB_STEP_SUMMARY"
-          for file in release/*.zip; do
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: release tag '${TAG}' must be a semver tag starting with 'v' (e.g. v0.1.0)" >&2
+            exit 1
+          fi
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+
+          artifacts_json="{}"
+          for key in windows-x86_64 windows-aarch64 linux-x86_64 linux-aarch64; do
+            file="release/${BIN_NAME}-${key}.zip"
+            [ -f "$file" ] || continue
             hash=$(sha256sum "$file" | awk '{print $1}')
             size=$(stat -c%s "$file")
             name=$(basename "$file")
+            url="https://github.com/${REPO}/releases/download/${TAG}/${name}"
             echo "ARTIFACT ${name} sha256=${hash} size_bytes=${size}"
-            echo "- \`${name}\`: \`sha256=${hash}\`, \`size_bytes=${size}\`" >> "$GITHUB_STEP_SUMMARY"
+            artifacts_json=$(jq \
+              --arg key "$key" \
+              --arg url "$url" \
+              --arg sha "$hash" \
+              --argjson size "$size" \
+              '.[$key] = {url: $url, sha256: $sha, size_bytes: $size}' \
+              <<< "$artifacts_json")
           done
+
+          {
+            echo "### Release artifacts for \`${TAG}\`"
+            echo ""
+            echo '```json'
+            jq -n --argjson artifacts "$artifacts_json" '{artifacts: $artifacts}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ github.sha }}
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          echo "Publishing assets to tag: ${TAG}"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release/*.zip --clobber
+          echo "Publishing assets to tag: ${RELEASE_TAG}"
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release/*.zip --clobber
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            gh release create "${RELEASE_TAG}" release/*.zip --target "${TARGET_SHA}" --title "${RELEASE_TAG}" --generate-notes
           else
-            gh release create "${TAG}" release/*.zip --title "${TAG}" --generate-notes
+            gh release create "${RELEASE_TAG}" release/*.zip --title "${RELEASE_TAG}" --generate-notes
           fi
