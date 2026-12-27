@@ -41,6 +41,14 @@ kind = "directory"
 required = false
 default = ""
 
+[[preferences]]
+key = "store_language"
+title = "Store Language"
+description = "Steam Store language code, such as english, french, or german"
+kind = "text"
+required = false
+default = "english"
+
 [permissions]
 network = ["store.steampowered.com"]
 open_uri = ["steam", "https", "file"]

@@ -18,9 +18,12 @@ pub const FILTER_ALL: &str = "all";
 pub const FILTER_RECENT: &str = "recent";
 pub const FILTER_LARGEST: &str = "largest";
 pub const FILTER_TOOLS: &str = "tools";
+pub const FILTER_UPDATES: &str = "updates";
 
 pub const STATE_UPDATE_REQUIRED: u32 = 0x2;
 pub const STATE_UPDATE_QUEUED: u32 = 0x8;
+pub const STATE_UPDATE_PAUSED: u32 = 0x200;
+pub const STATE_UPDATE_STARTED: u32 = 0x400;
 
 const POSTER_ARTWORK_CANDIDATES: [&str; 6] = [
     "library_600x900.jpg",
@@ -94,6 +97,7 @@ pub struct LibrarySnapshot {
     pub hero_artwork: HashMap<u64, String>,
     pub playtime_minutes: HashMap<u64, u64>,
     pub skipped_libraries: Vec<String>,
+    pub discovery_complete: bool,
 }
 
 pub fn normalize_filter(filter_id: &str) -> &'static str {
@@ -101,6 +105,7 @@ pub fn normalize_filter(filter_id: &str) -> &'static str {
         FILTER_RECENT => FILTER_RECENT,
         FILTER_LARGEST => FILTER_LARGEST,
         FILTER_TOOLS => FILTER_TOOLS,
+        FILTER_UPDATES => FILTER_UPDATES,
         _ => FILTER_ALL,
     }
 }
@@ -123,7 +128,9 @@ pub fn classify_app(appid: u64, name: &str) -> SteamAppKind {
 }
 
 pub fn is_update_pending(state_flags: u32) -> bool {
-    state_flags & (STATE_UPDATE_REQUIRED | STATE_UPDATE_QUEUED) != 0
+    state_flags
+        & (STATE_UPDATE_REQUIRED | STATE_UPDATE_QUEUED | STATE_UPDATE_PAUSED | STATE_UPDATE_STARTED)
+        != 0
 }
 
 pub fn normalize_path(raw: &str) -> String {
@@ -263,11 +270,18 @@ pub fn load_library(
         return snapshot;
     };
     snapshot.steam_root = Some(root.clone());
+    snapshot.discovery_complete = true;
 
     let mut libraries = Vec::new();
     push_candidate(&mut libraries, &root);
     let root_steamapps = join_path(&root, "steamapps");
     let library_folders_path = join_path(&root_steamapps, "libraryfolders.vdf");
+    let root_steamapps_entries = host.list_dir(&root_steamapps).ok();
+    let library_folders_present = root_steamapps_entries.as_ref().is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| !entry.is_dir && entry.name.eq_ignore_ascii_case("libraryfolders.vdf"))
+    });
     match host.read_text(&library_folders_path, MAX_VDF_BYTES) {
         Ok(text) => match vdf::parse_library_folders(&text) {
             Ok(paths) => {
@@ -276,14 +290,20 @@ pub fn load_library(
                 }
             }
             Err(error) => {
+                snapshot.discovery_complete = false;
                 eprintln!("runecall-steam: could not parse {library_folders_path}: {error}");
             }
         },
         Err(error) => {
+            // A missing optional file is normal for a single-library install. If the
+            // directory listing also failed, or the file exists but cannot be read,
+            // the set of libraries is incomplete.
+            if library_folders_present || root_steamapps_entries.is_none() {
+                snapshot.discovery_complete = false;
+            }
             eprintln!("runecall-steam: could not read {library_folders_path}: {error}");
         }
     }
-
     let mut apps = Vec::new();
     let mut seen_appids = HashSet::new();
     for library in &libraries {
@@ -291,6 +311,7 @@ pub fn load_library(
         let entries = match host.list_dir(&steamapps) {
             Ok(entries) => entries,
             Err(error) => {
+                snapshot.discovery_complete = false;
                 eprintln!("runecall-steam: skipping Steam library {library}: {error}");
                 snapshot.skipped_libraries.push(library.clone());
                 continue;
@@ -307,6 +328,7 @@ pub fn load_library(
             let text = match host.read_text(&entry.path, MAX_VDF_BYTES) {
                 Ok(text) => text,
                 Err(error) => {
+                    snapshot.discovery_complete = false;
                     eprintln!("runecall-steam: could not read {}: {error}", entry.path);
                     continue;
                 }
@@ -314,6 +336,7 @@ pub fn load_library(
             let manifest = match vdf::parse_app_manifest(&text) {
                 Ok(manifest) => manifest,
                 Err(error) => {
+                    snapshot.discovery_complete = false;
                     eprintln!(
                         "runecall-steam: skipping malformed manifest {}: {error}",
                         entry.path
@@ -507,6 +530,8 @@ pub fn apps_for_filter<'a>(apps: &'a [SteamApp], filter_id: &str) -> Vec<&'a Ste
         .filter(|app| {
             if filter == FILTER_TOOLS {
                 !app.kind.is_game()
+            } else if filter == FILTER_UPDATES {
+                app.kind.is_game() && is_update_pending(app.state_flags)
             } else {
                 app.kind.is_game()
             }
@@ -1119,6 +1144,22 @@ mod tests {
         assert_eq!(names(FILTER_LARGEST), vec![2, 3, 1]);
         assert_eq!(names(FILTER_TOOLS), vec![6, 4, 5]);
         assert_eq!(names("unknown"), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn updates_filter_only_contains_pending_games() {
+        let mut apps = vec![
+            test_app(1, "Alpha", SteamAppKind::Game, 1, 0),
+            test_app(2, "Beta", SteamAppKind::Game, 1, 0),
+            test_app(3, "Proton", SteamAppKind::Tool, 1, 0),
+        ];
+        apps[0].state_flags = 6;
+        apps[2].state_flags = 2;
+        let updates = apps_for_filter(&apps, FILTER_UPDATES)
+            .into_iter()
+            .map(|app| app.appid)
+            .collect::<Vec<_>>();
+        assert_eq!(updates, vec![1]);
     }
 
     #[test]

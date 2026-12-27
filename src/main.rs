@@ -18,7 +18,8 @@ use runecall_plugin_sdk::{HostClient, Plugin, SdkError, run_stdio};
 use serde_json::json;
 
 use crate::steam::{
-    FILTER_ALL, FILTER_LARGEST, FILTER_RECENT, FILTER_TOOLS, LibrarySnapshot, SteamApp,
+    FILTER_ALL, FILTER_LARGEST, FILTER_RECENT, FILTER_TOOLS, FILTER_UPDATES, LibrarySnapshot,
+    SteamApp,
 };
 use crate::store::StoreEnrichment;
 
@@ -27,6 +28,7 @@ const PROGRAM_NAME: &str = "runecall-steam";
 #[derive(Debug)]
 struct SteamPlugin {
     steam_path_pref: String,
+    store_language_pref: String,
     platform: String,
     snapshot: Option<LibrarySnapshot>,
     selected_filter: &'static str,
@@ -36,6 +38,7 @@ impl Default for SteamPlugin {
     fn default() -> Self {
         Self {
             steam_path_pref: String::new(),
+            store_language_pref: store::DEFAULT_STORE_LANGUAGE.to_string(),
             platform: "windows".to_string(),
             snapshot: None,
             selected_filter: FILTER_ALL,
@@ -66,7 +69,7 @@ impl SteamPlugin {
                     },
                     FilterOption {
                         id: FILTER_RECENT.to_string(),
-                        label: "Recently Played".to_string(),
+                        label: "Recent First".to_string(),
                     },
                     FilterOption {
                         id: FILTER_LARGEST.to_string(),
@@ -76,8 +79,17 @@ impl SteamPlugin {
                         id: FILTER_TOOLS.to_string(),
                         label: "Tools & Extras".to_string(),
                     },
+                    FilterOption {
+                        id: FILTER_UPDATES.to_string(),
+                        label: "Updates".to_string(),
+                    },
                 ],
-            });
+            })
+            .root_actions(ActionPanel::new().section(ActionSection {
+                title: Some("Library".to_string()),
+                actions: vec![Action::callback("refresh-library", "Refresh Library", json!({}))
+                    .icon(named_icon("download"))],
+            }));
 
         if filtered.is_empty() {
             view = view.empty_state(build_empty_state(self.selected_filter, snapshot));
@@ -87,6 +99,12 @@ impl SteamPlugin {
             }
         }
         view
+    }
+
+    fn reload_library(&mut self, host: &mut HostClient<'_>) {
+        let snapshot = steam::load_library(host, &self.steam_path_pref, &self.platform);
+        populate_index_best_effort(&snapshot, host);
+        self.snapshot = Some(snapshot);
     }
 
     fn find_app(&self, params: &ActionInvokedParams) -> Option<&SteamApp> {
@@ -123,6 +141,13 @@ impl Plugin for SteamPlugin {
             .and_then(|value| value.as_str())
             .unwrap_or("")
             .to_string();
+        self.store_language_pref = store::normalize_store_language(
+            params
+                .preferences
+                .get("store_language")
+                .and_then(|value| value.as_str())
+                .unwrap_or(""),
+        );
         Ok(InitializeResult {
             protocol_version: PROTOCOL_VERSION,
             capabilities: vec![
@@ -149,9 +174,7 @@ impl Plugin for SteamPlugin {
     ) -> Result<RenderFrame, SdkError> {
         match params.command_id.as_str() {
             "library" => {
-                let snapshot = steam::load_library(host, &self.steam_path_pref, &self.platform);
-                populate_index_best_effort(&snapshot, host);
-                self.snapshot = Some(snapshot);
+                self.reload_library(host);
                 Ok(RenderFrame::replace(self.build_grid()))
             }
             other => Err(SdkError::Rpc(RpcError::new(
@@ -180,36 +203,65 @@ impl Plugin for SteamPlugin {
         host: &mut HostClient<'_>,
     ) -> Result<RenderFrame, SdkError> {
         match params.action_id.as_str() {
-            "view-details" | "details" => {
-                let Some(app) = self.find_app(&params) else {
+            "view-details" | "details" | "refresh-details" => {
+                let refresh = params.action_id == "refresh-details";
+                let Some(app) = self.find_app(&params).cloned() else {
                     return Ok(RenderFrame::noop());
                 };
                 let appid = app.appid;
-                if let Some(enrichment) = store::load_cached(host, appid) {
+                let language = self.store_language_pref.clone();
+                if refresh {
+                    if let Err(error) =
+                        host.cache_delete(store::cache_key_for_language(appid, &language))
+                    {
+                        eprintln!("{PROGRAM_NAME}: failed to invalidate store cache: {error}");
+                    }
+                } else if let Some(enrichment) = store::load_cached(host, appid, &language) {
                     return Ok(RenderFrame::push(build_detail_view(
                         self.snapshot.as_ref(),
-                        app,
+                        &app,
                         Some(&enrichment),
                         false,
                     )));
                 }
-                let loading_frame =
-                    RenderFrame::push(build_detail_view(self.snapshot.as_ref(), app, None, true));
-                let loading_pushed = match host.emit_render(&loading_frame) {
+                let loading_frame = if refresh {
+                    RenderFrame::replace(build_detail_view(
+                        self.snapshot.as_ref(),
+                        &app,
+                        None,
+                        true,
+                    ))
+                } else {
+                    RenderFrame::push(build_detail_view(self.snapshot.as_ref(), &app, None, true))
+                };
+                let loading_emitted = match host.emit_render(&loading_frame) {
                     Ok(()) => true,
                     Err(error) => {
                         eprintln!("{PROGRAM_NAME}: failed to emit loading detail view: {error}");
                         false
                     }
                 };
-                let enrichment = store::fetch_and_cache(host, appid);
+                let enrichment = store::fetch_and_cache(host, appid, &language);
                 let enrichment = enrichment.is_useful().then_some(&enrichment);
-                Ok(final_detail_frame(
-                    loading_pushed,
-                    self.snapshot.as_ref(),
-                    app,
-                    enrichment,
-                ))
+                if refresh {
+                    Ok(RenderFrame::replace(build_detail_view(
+                        self.snapshot.as_ref(),
+                        &app,
+                        enrichment,
+                        false,
+                    )))
+                } else {
+                    Ok(final_detail_frame(
+                        loading_emitted,
+                        self.snapshot.as_ref(),
+                        &app,
+                        enrichment,
+                    ))
+                }
+            }
+            "refresh-library" => {
+                self.reload_library(host);
+                Ok(RenderFrame::replace(self.build_grid()))
             }
             "back" => Ok(RenderFrame::pop()),
             _ => Ok(RenderFrame::noop()),
@@ -299,6 +351,10 @@ fn final_detail_frame(
 }
 
 fn populate_index_best_effort(snapshot: &LibrarySnapshot, host: &mut HostClient<'_>) {
+    if !snapshot.discovery_complete {
+        eprintln!("{PROGRAM_NAME}: skipping automatic index sync because discovery was incomplete");
+        return;
+    }
     let entries = build_index_entries(snapshot);
     if let Err(error) = host.index_replace(entries) {
         eprintln!("{PROGRAM_NAME}: automatic index sync failed: {error}");
@@ -354,7 +410,7 @@ fn build_badge(app: &SteamApp) -> Accessory {
             tag: None,
             icon: None,
             tone: Tone::Warning,
-            tooltip: Some("An update is queued or required in Steam".to_string()),
+            tooltip: Some("An update is queued, paused, or required in Steam".to_string()),
         }
     } else {
         Accessory {
@@ -387,6 +443,16 @@ fn launch_action(app: &SteamApp) -> Action {
     .tone(Tone::Accent)
 }
 
+fn refresh_details_action(app: &SteamApp) -> Action {
+    Action::callback(
+        "refresh-details",
+        "Refresh Details",
+        json!({ "appid": app.appid }),
+    )
+    .icon(named_icon("download"))
+    .shortcut("Ctrl+R")
+}
+
 fn view_in_library_action(app: &SteamApp) -> Action {
     Action::open_uri(
         "view-in-library",
@@ -410,6 +476,30 @@ fn copy_appid_action(app: &SteamApp) -> Action {
         .icon(named_icon("copy"))
 }
 
+fn web_store_url(app: &SteamApp) -> String {
+    format!("https://store.steampowered.com/app/{}", app.appid)
+}
+
+fn copy_install_path_action(app: &SteamApp) -> Action {
+    Action::copy_text(
+        "copy-install-path",
+        "Copy Install Path",
+        steam::install_folder(app),
+        false,
+    )
+    .icon(named_icon("copy"))
+}
+
+fn copy_store_url_action(app: &SteamApp) -> Action {
+    Action::copy_text(
+        "copy-store-url",
+        "Copy Store URL",
+        web_store_url(app),
+        false,
+    )
+    .icon(named_icon("copy"))
+}
+
 fn browse_files_action(app: &SteamApp) -> Action {
     Action::open_uri(
         "browse-files",
@@ -430,39 +520,50 @@ fn uninstall_action(app: &SteamApp) -> Action {
     .confirm(uninstall_confirm(app))
 }
 
+fn primary_actions(app: &SteamApp) -> Vec<Action> {
+    vec![launch_action(app)]
+}
+
 fn build_actions(app: &SteamApp) -> ActionPanel {
+    let mut actions = primary_actions(app);
+    actions.push(
+        Action::callback(
+            "view-details",
+            "View Details",
+            json!({ "appid": app.appid }),
+        )
+        .icon(named_icon("book"))
+        .shortcut("Ctrl+Enter"),
+    );
+    actions.extend([
+        view_in_library_action(app),
+        store_action(app),
+        copy_appid_action(app),
+        browse_files_action(app),
+        uninstall_action(app),
+    ]);
     ActionPanel::new().section(ActionSection {
         title: Some("Actions".to_string()),
-        actions: vec![
-            launch_action(app),
-            Action::callback(
-                "view-details",
-                "View Details",
-                json!({ "appid": app.appid }),
-            )
-            .icon(named_icon("book"))
-            .shortcut("Ctrl+Enter"),
-            view_in_library_action(app),
-            store_action(app),
-            copy_appid_action(app),
-            browse_files_action(app),
-            uninstall_action(app),
-        ],
+        actions,
     })
 }
 
 fn build_detail_actions(app: &SteamApp) -> ActionPanel {
+    let mut actions = primary_actions(app);
+    actions.extend([
+        view_in_library_action(app),
+        store_action_with_title(app, "View on Steam Store"),
+        copy_store_url_action(app),
+        copy_appid_action(app),
+        browse_files_action(app),
+        copy_install_path_action(app),
+        refresh_details_action(app),
+        uninstall_action(app),
+    ]);
     ActionPanel::new()
         .section(ActionSection {
             title: Some("Actions".to_string()),
-            actions: vec![
-                launch_action(app),
-                view_in_library_action(app),
-                store_action_with_title(app, "View on Steam Store"),
-                copy_appid_action(app),
-                browse_files_action(app),
-                uninstall_action(app),
-            ],
+            actions,
         })
         .section(ActionSection {
             title: Some("Navigation".to_string()),
@@ -504,20 +605,123 @@ fn unique_labels<'a>(values: impl IntoIterator<Item = &'a String>) -> Vec<String
     labels
 }
 
+fn joined_nonempty<'a>(values: impl IntoIterator<Item = &'a String>) -> String {
+    values
+        .into_iter()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_count(value: u64) -> String {
+    let digits = value.to_string();
+    let mut formatted = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, character) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            formatted.push(',');
+        }
+        formatted.push(character);
+    }
+    formatted
+}
+
+fn bounded_text(value: &str, max_chars: usize) -> String {
+    let mut chars = value.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
+fn escape_markdown_blocks(input: &str) -> String {
+    input
+        .lines()
+        .map(escape_markdown)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn feature_tone(label: &str) -> Option<Tone> {
+    let lower = label.to_ascii_lowercase();
+    if lower.contains("steam deck") || lower.contains("deck verified") {
+        Some(Tone::Accent)
+    } else if lower.contains("controller") {
+        Some(Tone::Success)
+    } else if lower.contains("cloud") {
+        Some(Tone::Accent)
+    } else if lower == "vr" || lower.contains("vr support") || lower.contains("virtual reality") {
+        Some(Tone::Neutral)
+    } else if lower.contains("single-player") || lower.contains("single player") {
+        Some(Tone::Success)
+    } else if lower.contains("multi-player")
+        || lower.contains("multiplayer")
+        || lower.contains("co-op")
+        || lower.contains("split screen")
+        || lower.contains("shared screen")
+    {
+        Some(Tone::Neutral)
+    } else {
+        None
+    }
+}
+
 fn detail_highlights(enrichment: Option<&StoreEnrichment>) -> Vec<String> {
     let Some(enrichment) = enrichment else {
         return Vec::new();
     };
-    let mut labels = unique_labels(enrichment.categories.iter().chain(enrichment.genres.iter()));
+    let mut labels = unique_labels(enrichment.genres.iter());
+    if labels.is_empty() {
+        labels = unique_labels(
+            enrichment
+                .categories
+                .iter()
+                .filter(|label| feature_tone(label).is_none()),
+        );
+    }
     labels.truncate(5);
     labels
+}
+
+fn detail_feature_tags(enrichment: Option<&StoreEnrichment>) -> Vec<Accessory> {
+    let Some(enrichment) = enrichment else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    enrichment
+        .categories
+        .iter()
+        .filter_map(|label| {
+            let tone = feature_tone(label)?;
+            let label = label.trim();
+            if label.is_empty() || !seen.insert(label.to_ascii_lowercase()) {
+                return None;
+            }
+            Some(Accessory {
+                text: None,
+                tag: Some(label.to_string()),
+                icon: None,
+                tone,
+                tooltip: None,
+            })
+        })
+        .take(6)
+        .collect()
 }
 
 fn detail_tag_labels(enrichment: Option<&StoreEnrichment>) -> Vec<String> {
     let Some(enrichment) = enrichment else {
         return Vec::new();
     };
-    let mut labels = unique_labels(enrichment.genres.iter().chain(enrichment.categories.iter()));
+    let highlights = detail_highlights(Some(enrichment));
+    let mut labels = unique_labels(enrichment.categories.iter().filter(|label| {
+        feature_tone(label).is_none()
+            && !highlights
+                .iter()
+                .any(|highlight| highlight.eq_ignore_ascii_case(label))
+    }));
     labels.truncate(6);
     labels
 }
@@ -528,12 +732,27 @@ fn review_summary(enrichment: &StoreEnrichment) -> Option<(String, Tone)> {
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let value = match (enrichment.review_percent, description) {
+    let mut value = match (enrichment.review_percent, description) {
         (Some(percent), Some(description)) => format!("{percent}% {description}"),
         (Some(percent), None) => format!("{percent}%"),
         (None, Some(description)) => description.to_string(),
-        (None, None) => return None,
+        (None, None) => String::new(),
     };
+    if let Some(count) = enrichment.review_count.filter(|count| *count > 0) {
+        let count_label = if count == 1 {
+            "1 review".to_string()
+        } else {
+            format!("{} reviews", format_count(count))
+        };
+        if value.is_empty() {
+            value = count_label;
+        } else {
+            value = format!("{value} · {count_label}");
+        }
+    }
+    if value.is_empty() {
+        return None;
+    }
     let tone = match enrichment.review_percent {
         Some(percent) if percent >= 70 => Tone::Success,
         Some(percent) if percent >= 40 => Tone::Warning,
@@ -543,47 +762,112 @@ fn review_summary(enrichment: &StoreEnrichment) -> Option<(String, Tone)> {
     Some((value, tone))
 }
 
+fn release_label(enrichment: &StoreEnrichment) -> Option<String> {
+    let date = enrichment
+        .release_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match (enrichment.release_coming_soon.unwrap_or(false), date) {
+        (true, Some(date)) => Some(format!("Coming soon · {date}")),
+        (true, None) => Some("Coming soon".to_string()),
+        (false, Some(date)) => Some(date.to_string()),
+        (false, None) => None,
+    }
+}
+
+fn price_label(enrichment: &StoreEnrichment) -> Option<(String, Tone)> {
+    if enrichment.is_free == Some(true) {
+        return Some(("Free to Play".to_string(), Tone::Success));
+    }
+    let initial = enrichment
+        .price_initial_formatted
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let final_price = enrichment
+        .price_final_formatted
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let discount = enrichment.price_discount_percent;
+    let value = match (initial, final_price, discount) {
+        (Some(initial), Some(final_price), Some(percent)) if percent > 0 => {
+            format!("{initial} → {final_price} ({percent}% off)")
+        }
+        (_, Some(final_price), _) => final_price.to_string(),
+        (Some(initial), None, _) => initial.to_string(),
+        _ => return None,
+    };
+    let tone = if discount.is_some_and(|percent| percent > 0) {
+        Tone::Success
+    } else {
+        Tone::Neutral
+    };
+    Some((value, tone))
+}
+
+fn escape_markdown(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for character in input.chars() {
+        match character {
+            '\n' | '\r' => escaped.push(' '),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '~' | '#' | '!' | '|' => {
+                escaped.push('\\');
+                escaped.push(character);
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 fn build_detail_content(
     snapshot: Option<&LibrarySnapshot>,
     app: &SteamApp,
     enrichment: Option<&StoreEnrichment>,
 ) -> DetailContent {
-    let mut markdown = format!("# {}\n\n", app.name);
-    let summary = enrichment
+    let mut markdown = format!("# {}\n\n", escape_markdown(&app.name));
+    if let Some(summary) = enrichment
         .and_then(|value| value.short_description.as_deref())
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("Installed locally in Steam at `{}`.", app.library_folder));
-    markdown.push_str(&summary);
-    markdown.push_str("\n\n");
+    {
+        markdown.push_str(&escape_markdown(summary));
+        markdown.push_str("\n\n");
+    }
+    if let Some(about) = enrichment
+        .and_then(|value| value.about_description.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        markdown.push_str("## About\n\n");
+        markdown.push_str(&escape_markdown_blocks(&bounded_text(about, 1_200)));
+        markdown.push_str("\n\n");
+    }
 
     let highlights = detail_highlights(enrichment);
     if !highlights.is_empty() {
         markdown.push_str("## Highlights\n\n");
         for label in &highlights {
-            markdown.push_str(&format!("- {label}\n"));
+            markdown.push_str(&format!("- {}\n", escape_markdown(label)));
         }
         markdown.push('\n');
     }
 
-    markdown.push_str("## Installation\n\n");
-    markdown.push_str(&format!("- Installed in `{}`\n", app.library_folder));
-    markdown.push_str(&format!("- AppID `{}`\n", app.appid));
-    markdown.push_str(&format!(
-        "- Size on disk: {}\n",
-        steam::format_size(app.size_on_disk)
-    ));
+    if let Some(requirements) = enrichment
+        .and_then(|value| value.system_requirements.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        markdown.push_str("## System Requirements\n\n");
+        markdown.push_str(&escape_markdown_blocks(&bounded_text(requirements, 800)));
+        markdown.push_str("\n\n");
+    }
 
     let mut metadata = Vec::new();
     if let Some(enrichment) = enrichment {
-        let developers = enrichment
-            .developers
-            .iter()
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let developers = joined_nonempty(enrichment.developers.iter());
         if !developers.is_empty() {
             metadata.push(MetadataItem::Label {
                 title: "Developer".to_string(),
@@ -591,16 +875,23 @@ fn build_detail_content(
                 tone: Tone::Accent,
             });
         }
-        if let Some(release) = enrichment
-            .release_date
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
+        let publishers = joined_nonempty(enrichment.publishers.iter());
+        if !publishers.is_empty() {
+            metadata.push(MetadataItem::Label {
+                title: "Publisher".to_string(),
+                value: publishers,
+                tone: Tone::Neutral,
+            });
+        }
+        if let Some(release) = release_label(enrichment) {
             metadata.push(MetadataItem::Label {
                 title: "Release".to_string(),
-                value: release.to_string(),
-                tone: Tone::Neutral,
+                value: release,
+                tone: if enrichment.release_coming_soon == Some(true) {
+                    Tone::Accent
+                } else {
+                    Tone::Neutral
+                },
             });
         }
         if let Some((value, tone)) = review_summary(enrichment) {
@@ -608,6 +899,20 @@ fn build_detail_content(
                 title: "User Score".to_string(),
                 value,
                 tone,
+            });
+        }
+        if let Some((value, tone)) = price_label(enrichment) {
+            metadata.push(MetadataItem::Label {
+                title: "Price".to_string(),
+                value,
+                tone,
+            });
+        }
+        let features = detail_feature_tags(Some(enrichment));
+        if !features.is_empty() {
+            metadata.push(MetadataItem::TagList {
+                title: "Features".to_string(),
+                tags: features,
             });
         }
         let tags = detail_tag_labels(Some(enrichment));
@@ -630,6 +935,16 @@ fn build_detail_content(
             });
         }
     }
+    let (status, status_tone) = if steam::is_update_pending(app.state_flags) {
+        ("Update pending", Tone::Warning)
+    } else {
+        ("Installed", Tone::Success)
+    };
+    metadata.push(MetadataItem::Label {
+        title: "Status".to_string(),
+        value: status.to_string(),
+        tone: status_tone,
+    });
     if let Some(playtime) = playtime_label(snapshot, app) {
         metadata.push(MetadataItem::Label {
             title: "Play Time".to_string(),
@@ -637,12 +952,6 @@ fn build_detail_content(
             tone: Tone::Accent,
         });
     }
-    metadata.push(MetadataItem::Separator);
-    metadata.push(MetadataItem::Link {
-        title: "Store Page".to_string(),
-        text: "Open Steam store page".to_string(),
-        url: format!("https://store.steampowered.com/app/{}", app.appid),
-    });
     metadata.push(MetadataItem::Label {
         title: "Size on Disk".to_string(),
         value: steam::format_size(app.size_on_disk),
@@ -653,15 +962,44 @@ fn build_detail_content(
         value: steam::last_played_date(app.last_played),
         tone: Tone::Neutral,
     });
-    metadata.push(MetadataItem::Label {
+    metadata.push(MetadataItem::Link {
         title: "Library Folder".to_string(),
-        value: app.library_folder.clone(),
-        tone: Tone::Muted,
+        text: app.library_folder.clone(),
+        url: steam::file_uri(&app.library_folder),
+    });
+    let install_folder = steam::install_folder(app);
+    metadata.push(MetadataItem::Link {
+        title: "Install Folder".to_string(),
+        text: install_folder.clone(),
+        url: steam::file_uri(&install_folder),
     });
     metadata.push(MetadataItem::Label {
         title: "AppID".to_string(),
         value: app.appid.to_string(),
         tone: Tone::Neutral,
+    });
+
+    metadata.push(MetadataItem::Separator);
+    let store_url = web_store_url(app);
+    metadata.push(MetadataItem::Link {
+        title: "Store Page".to_string(),
+        text: "Open Steam store page".to_string(),
+        url: store_url.clone(),
+    });
+    metadata.push(MetadataItem::Link {
+        title: "Reviews".to_string(),
+        text: "Read user reviews".to_string(),
+        url: format!("{store_url}/reviews/"),
+    });
+    metadata.push(MetadataItem::Link {
+        title: "Screenshots".to_string(),
+        text: "View screenshots".to_string(),
+        url: format!("{store_url}/screenshots/"),
+    });
+    metadata.push(MetadataItem::Link {
+        title: "Community".to_string(),
+        text: "Open Steam Community".to_string(),
+        url: format!("https://steamcommunity.com/app/{}", app.appid),
     });
 
     DetailContent {
@@ -718,6 +1056,11 @@ fn build_empty_state(filter: &str, snapshot: Option<&LibrarySnapshot>) -> EmptyS
             "No tools or extras found",
             "No Steam redistributables, runtimes, or soundtracks were found.".to_string(),
         )
+    } else if filter == FILTER_UPDATES {
+        (
+            "No pending updates",
+            "Steam has no queued, paused, or required game updates.".to_string(),
+        )
     } else {
         (
             "No Steam games found",
@@ -762,11 +1105,11 @@ mod tests {
 
     use runecall_plugin_sdk::proto::PROTOCOL_VERSION;
     use runecall_plugin_sdk::proto::rpc::{
-        CacheGetParams, CacheSetParams, CommandOutcome, ERR_HOST_SERVICE, ERR_INVALID_PARAMS,
-        ERR_METHOD_NOT_FOUND, FsDirEntry, FsListDirParams, FsReadTextParams, HttpFetchParams,
-        IndexEntry, IndexReplaceParams, IndexSyncResult, InitializeResult, OpenUriParams,
-        RegistryReadParams, RpcError, RpcId, RpcMessage, RpcRequest, decode_line, encode_line,
-        methods,
+        CacheDeleteParams, CacheGetParams, CacheSetParams, CommandOutcome, ERR_HOST_SERVICE,
+        ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, FsDirEntry, FsListDirParams, FsReadTextParams,
+        HttpFetchParams, IndexEntry, IndexReplaceParams, IndexSyncResult, InitializeResult,
+        OpenUriParams, RegistryReadParams, RpcError, RpcId, RpcMessage, RpcRequest, decode_line,
+        encode_line, methods,
     };
     use runecall_plugin_sdk::{SdkError, run_io};
 
@@ -898,6 +1241,7 @@ mod tests {
         http_requests: Vec<HttpFetchParams>,
         cache: BTreeMap<String, String>,
         cache_writes: Vec<CacheSetParams>,
+        cache_deletes: Vec<String>,
     }
 
     impl FakeHost {
@@ -1043,6 +1387,12 @@ mod tests {
                     self.cache_writes.push(params);
                     Ok(json!({ "ok": true }))
                 }
+                methods::HOST_CACHE_DELETE => {
+                    let params: CacheDeleteParams = parse_host_params(request)?;
+                    self.cache.remove(&params.key);
+                    self.cache_deletes.push(params.key);
+                    Ok(json!({ "ok": true }))
+                }
                 other => Err(RpcError::new(
                     ERR_METHOD_NOT_FOUND,
                     format!("unexpected host method in test: {other}"),
@@ -1148,6 +1498,10 @@ mod tests {
         }
 
         fn initialize(&mut self) -> InitializeResult {
+            self.initialize_with_language("english")
+        }
+
+        fn initialize_with_language(&mut self, language: &str) -> InitializeResult {
             let value = self.call_ok(
                 methods::INITIALIZE,
                 json!({
@@ -1155,7 +1509,7 @@ mod tests {
                     "host_version": "0.12.0",
                     "platform": "windows",
                     "capabilities": ["grid", "detail", "action_panel", "index_sync", "open_uri", "fs_read", "registry_read", "client_filtering", "confirm_action", "clipboard", "http_fetch", "cache"],
-                    "preferences": { "steam_path": "" },
+                    "preferences": { "steam_path": "", "store_language": language },
                     "plugin_dir": "C:/dev/runecall-steam",
                     "cache_dir": "C:/cache/steam"
                 }),
@@ -1306,12 +1660,38 @@ mod tests {
         host
     }
 
+    fn sample_complete_fake_host() -> FakeHost {
+        let mut host = sample_fake_host();
+        host.denied_prefixes.clear();
+        host.files
+            .remove("E:/LockedLibrary/steamapps/appmanifest_999.acf");
+        host.add_file(
+            "C:/Steam/steamapps/libraryfolders.vdf",
+            r#"
+            "libraryfolders"
+            {
+                "0"
+                {
+                    "path" "C:\\Steam"
+                    "apps" { "440" "1" "620" "1" "228980" "1" }
+                }
+                "1"
+                {
+                    "path" "D:\\SteamLibrary"
+                }
+            }
+            "#,
+        );
+        host
+    }
+
     const APP_DETAILS_BODY: &str = r#"
     {
         "1245620": {
             "success": true,
             "data": {
                 "short_description": "<strong>Rise, Tarnished</strong> &amp; become Elden Lord.",
+                "detailed_description": "<p>Rise, Tarnished. <strong>Explore</strong> the Lands Between.</p><p>Second paragraph.</p>",
                 "developers": ["FromSoftware Inc."],
                 "publishers": ["FromSoftware Inc.", "Bandai Namco Entertainment"],
                 "release_date": { "coming_soon": false, "date": "25 Feb, 2022" },
@@ -1324,7 +1704,17 @@ mod tests {
                     { "id": "22", "description": "Steam Achievements" },
                     { "id": "28", "description": "Full controller support" },
                     { "id": "23", "description": "Steam Cloud" }
-                ]
+                ],
+                "windows_requirement": {
+                    "minimum": "<strong>OS:</strong> Windows 10",
+                    "recommended": "<strong>OS:</strong> Windows 11"
+                },
+                "is_free": false,
+                "price_overview": {
+                    "initial_formatted": "$59.99",
+                    "final_formatted": "$29.99",
+                    "discount_percent": 50
+                }
             }
         }
     }
@@ -1344,12 +1734,16 @@ mod tests {
     fn sample_enrichment() -> StoreEnrichment {
         StoreEnrichment {
             short_description: Some("Rise, Tarnished & become Elden Lord.".to_string()),
+            about_description: Some(
+                "Rise, Tarnished. Explore the Lands Between.\nSecond paragraph.".to_string(),
+            ),
             developers: vec!["FromSoftware Inc.".to_string()],
             publishers: vec![
                 "FromSoftware Inc.".to_string(),
                 "Bandai Namco Entertainment".to_string(),
             ],
             release_date: Some("25 Feb, 2022".to_string()),
+            release_coming_soon: Some(false),
             genres: vec!["Action".to_string(), "RPG".to_string()],
             categories: vec![
                 "Single-player".to_string(),
@@ -1357,8 +1751,16 @@ mod tests {
                 "Full controller support".to_string(),
                 "Steam Cloud".to_string(),
             ],
+            system_requirements: Some(
+                "Windows:\nMinimum:\nOS: Windows 10\n\nRecommended:\nOS: Windows 11".to_string(),
+            ),
             review_percent: Some(92),
             review_desc: Some("Very Positive".to_string()),
+            review_count: Some(1000),
+            is_free: Some(false),
+            price_final_formatted: Some("$29.99".to_string()),
+            price_initial_formatted: Some("$59.99".to_string()),
+            price_discount_percent: Some(50),
         }
     }
 
@@ -1477,7 +1879,7 @@ mod tests {
 
     #[test]
     fn end_to_end_library_sync_and_open_steam_flow() {
-        let mut harness = Harness::spawn(sample_fake_host());
+        let mut harness = Harness::spawn(sample_complete_fake_host());
         let initialize = harness.initialize();
         assert_eq!(initialize.protocol_version, PROTOCOL_VERSION);
         assert!(
@@ -1515,7 +1917,7 @@ mod tests {
                 .iter()
                 .map(|option| option.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["all", "recent", "largest", "tools"]
+            vec!["all", "recent", "largest", "tools", "updates"]
         );
         assert_eq!(
             item_titles(&grid),
@@ -1742,16 +2144,24 @@ mod tests {
         assert!(markdown.starts_with("# Elden Ring\n\n"));
         assert!(markdown.contains("Rise, Tarnished & become Elden Lord."));
         assert!(markdown.contains("## Highlights"));
-        assert!(markdown.contains("- Single-player"));
-        assert!(markdown.contains("- Steam Cloud"));
-        assert!(markdown.contains("## Installation"));
-        assert!(markdown.contains("- Installed in `D:/SteamLibrary`"));
-        assert!(markdown.contains("- AppID `1245620`"));
-        assert!(markdown.contains("- Size on disk: 70.0 GB"));
+        assert!(markdown.contains("## About"));
+        assert!(markdown.contains("Second paragraph."));
+        assert!(markdown.contains("- Action"));
+        assert!(markdown.contains("- RPG"));
+        assert!(markdown.contains("## System Requirements"));
+        assert!(!markdown.contains("## Installation"));
+        assert!(!markdown.contains("D:/SteamLibrary"));
         let metadata = &detail.content.metadata;
         assert_eq!(
             metadata_label(metadata, "Developer"),
             Some(("FromSoftware Inc.", Tone::Accent))
+        );
+        assert_eq!(
+            metadata_label(metadata, "Publisher"),
+            Some((
+                "FromSoftware Inc., Bandai Namco Entertainment",
+                Tone::Neutral
+            ))
         );
         assert_eq!(
             metadata_label(metadata, "Release"),
@@ -1759,7 +2169,7 @@ mod tests {
         );
         assert_eq!(
             metadata_label(metadata, "User Score"),
-            Some(("92% Very Positive", Tone::Success))
+            Some(("92% Very Positive · 1,000 reviews", Tone::Success))
         );
         assert!(
             metadata
@@ -1782,8 +2192,15 @@ mod tests {
             Some(("2024-03-09", Tone::Neutral))
         );
         assert_eq!(
-            metadata_label(metadata, "Library Folder"),
-            Some(("D:/SteamLibrary", Tone::Muted))
+            metadata_link(metadata, "Library Folder"),
+            Some(("D:/SteamLibrary", "file:///D:/SteamLibrary"))
+        );
+        assert_eq!(
+            metadata_link(metadata, "Install Folder"),
+            Some((
+                "D:/SteamLibrary/steamapps/common/Elden Ring",
+                "file:///D:/SteamLibrary/steamapps/common/Elden%20Ring"
+            ))
         );
         assert_eq!(
             metadata_label(metadata, "AppID"),
@@ -1793,24 +2210,21 @@ mod tests {
             metadata_label(metadata, "Play Time"),
             Some(("42.6 hours", Tone::Accent))
         );
-        let tags = metadata_tags(metadata, "Tags").expect("tags metadata");
-        assert_eq!(tags.len(), 6);
+        let features = metadata_tags(metadata, "Features").expect("features metadata");
+        assert_eq!(features.len(), 3);
         assert_eq!(
-            tags.iter()
+            features
+                .iter()
                 .filter_map(|tag| tag.tag.as_deref())
                 .collect::<Vec<_>>(),
-            vec![
-                "Action",
-                "RPG",
-                "Single-player",
-                "Steam Achievements",
-                "Full controller support",
-                "Steam Cloud"
-            ]
+            vec!["Single-player", "Full controller support", "Steam Cloud"]
         );
-        assert_eq!(tags[0].tone, Tone::Accent);
-        assert_eq!(tags[1].tone, Tone::Success);
-        assert_eq!(tags[2].tone, Tone::Neutral);
+        assert_eq!(features[0].tone, Tone::Success);
+        assert_eq!(features[1].tone, Tone::Success);
+        assert_eq!(features[2].tone, Tone::Accent);
+        let tags = metadata_tags(metadata, "Tags").expect("tags metadata");
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].tag.as_deref(), Some("Steam Achievements"));
         let detail_actions = detail.actions.as_ref().expect("detail actions");
         assert_eq!(
             action_ids(detail_actions),
@@ -1818,8 +2232,11 @@ mod tests {
                 "launch",
                 "view-in-library",
                 "store",
+                "copy-store-url",
                 "copy-appid",
                 "browse-files",
+                "copy-install-path",
+                "refresh-details",
                 "uninstall",
                 "back"
             ]
@@ -1840,7 +2257,7 @@ mod tests {
                 uri: "steam://store/1245620".to_string()
             }
         );
-        let browse = &detail_actions.sections[0].actions[4];
+        let browse = &detail_actions.sections[0].actions[5];
         assert_eq!(browse.title, "Browse Files");
         assert_eq!(
             browse.kind,
@@ -1848,7 +2265,7 @@ mod tests {
                 uri: "file:///D:/SteamLibrary/steamapps/common/Elden%20Ring".to_string()
             }
         );
-        let uninstall = &detail_actions.sections[0].actions[5];
+        let uninstall = &detail_actions.sections[0].actions[8];
         assert_eq!(uninstall.tone, Tone::Danger);
         let confirm = uninstall.confirm.as_ref().expect("uninstall confirm");
         assert!(confirm.destructive);
@@ -1915,7 +2332,7 @@ mod tests {
 
     #[test]
     fn automatic_index_failure_does_not_fail_open_library() {
-        let mut fake = sample_fake_host();
+        let mut fake = sample_complete_fake_host();
         fake.index_error = Some("index store unavailable".to_string());
         let mut harness = Harness::spawn(fake);
         harness.initialize();
@@ -1939,6 +2356,38 @@ mod tests {
         assert!(result.is_ok(), "run_io failed: {result:?}");
         assert_eq!(fake.index_attempts, 1);
         assert!(fake.index_entries.is_empty());
+    }
+
+    #[test]
+    fn incomplete_discovery_does_not_replace_the_existing_index() {
+        let mut fake = sample_fake_host();
+        fake.index_entries.push(Vec::new());
+        let mut harness = Harness::spawn(fake);
+        harness.initialize();
+        open_library(&mut harness);
+
+        assert_eq!(harness.fake.index_attempts, 0);
+        assert_eq!(harness.fake.index_entries.len(), 1);
+
+        harness.call_ok(methods::SHUTDOWN, Value::Null);
+        let (_, result, _) = harness.finish();
+        assert!(result.is_ok(), "run_io failed: {result:?}");
+    }
+
+    #[test]
+    fn missing_optional_library_folders_file_still_allows_indexing() {
+        let mut fake = sample_complete_fake_host();
+        fake.files.remove("C:/Steam/steamapps/libraryfolders.vdf");
+        let mut harness = Harness::spawn(fake);
+        harness.initialize();
+        open_library(&mut harness);
+
+        assert_eq!(harness.fake.index_attempts, 1);
+        assert_eq!(harness.fake.index_entries.len(), 1);
+
+        harness.call_ok(methods::SHUTDOWN, Value::Null);
+        let (_, result, _) = harness.finish();
+        assert!(result.is_ok(), "run_io failed: {result:?}");
     }
 
     fn detail_view_from_frame(frame: RenderFrame) -> DetailView {
@@ -1972,7 +2421,7 @@ mod tests {
 
     #[test]
     fn view_details_cache_miss_emits_loading_push_fetches_and_caches() {
-        let mut fake = sample_fake_host();
+        let mut fake = sample_complete_fake_host();
         let details_url = store::appdetails_url(1_245_620);
         let reviews_url = store::appreviews_url(1_245_620);
         fake.set_http_response(&details_url, 200, APP_DETAILS_BODY);
@@ -2029,9 +2478,8 @@ mod tests {
             .markdown
             .as_deref()
             .expect("loading markdown");
-        assert!(loading_markdown.contains("# Elden Ring"));
-        assert!(loading_markdown.contains("Installed locally in Steam at `D:/SteamLibrary`."));
-        assert!(!loading_markdown.contains("## Highlights"));
+        assert_eq!(loading_markdown, "# Elden Ring\n\n");
+        assert!(!loading_markdown.contains("## Installation"));
         assert_eq!(
             metadata_label(&loading.content.metadata, "Play Time"),
             Some(("42.6 hours", Tone::Accent))
@@ -2058,15 +2506,14 @@ mod tests {
         let markdown = detail.content.markdown.as_deref().expect("detail markdown");
         assert!(markdown.starts_with("# Elden Ring\n\n"));
         assert!(markdown.contains("Rise, Tarnished & become Elden Lord."));
+        assert!(markdown.contains("## About"));
+        assert!(markdown.contains("Second paragraph."));
         assert!(markdown.contains("## Highlights"));
-        assert!(markdown.contains("- Single-player"));
-        assert!(markdown.contains("- Steam Cloud"));
         assert!(markdown.contains("- Action"));
-        assert!(!markdown.contains("- RPG"));
-        assert!(markdown.contains("## Installation"));
-        assert!(markdown.contains("- Installed in `D:/SteamLibrary`"));
-        assert!(markdown.contains("- AppID `1245620`"));
-        assert!(markdown.contains("- Size on disk: 70.0 GB"));
+        assert!(markdown.contains("- RPG"));
+        assert!(markdown.contains("## System Requirements"));
+        assert!(!markdown.contains("## Installation"));
+        assert!(!markdown.contains("D:/SteamLibrary"));
 
         let metadata = &detail.content.metadata;
         assert_eq!(
@@ -2074,22 +2521,32 @@ mod tests {
             Some(("FromSoftware Inc.", Tone::Accent))
         );
         assert_eq!(
+            metadata_label(metadata, "Publisher"),
+            Some((
+                "FromSoftware Inc., Bandai Namco Entertainment",
+                Tone::Neutral
+            ))
+        );
+        assert_eq!(
             metadata_label(metadata, "Release"),
             Some(("25 Feb, 2022", Tone::Neutral))
         );
         assert_eq!(
             metadata_label(metadata, "User Score"),
-            Some(("92% Very Positive", Tone::Success))
+            Some(("92% Very Positive · 1,000 reviews", Tone::Success))
         );
         assert_eq!(
             metadata_label(metadata, "Play Time"),
             Some(("42.6 hours", Tone::Accent))
         );
+        let features = metadata_tags(metadata, "Features").expect("features metadata");
+        assert_eq!(features.len(), 3);
+        assert_eq!(features[0].tone, Tone::Success);
+        assert_eq!(features[1].tone, Tone::Success);
+        assert_eq!(features[2].tone, Tone::Accent);
         let tags = metadata_tags(metadata, "Tags").expect("tags metadata");
-        assert_eq!(tags.len(), 6);
-        assert_eq!(tags[0].tone, Tone::Accent);
-        assert_eq!(tags[1].tone, Tone::Success);
-        assert_eq!(tags[2].tone, Tone::Neutral);
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].tag.as_deref(), Some("Steam Achievements"));
         assert!(
             metadata
                 .iter()
@@ -2111,8 +2568,15 @@ mod tests {
             Some(("2024-03-09", Tone::Neutral))
         );
         assert_eq!(
-            metadata_label(metadata, "Library Folder"),
-            Some(("D:/SteamLibrary", Tone::Muted))
+            metadata_link(metadata, "Library Folder"),
+            Some(("D:/SteamLibrary", "file:///D:/SteamLibrary"))
+        );
+        assert_eq!(
+            metadata_link(metadata, "Install Folder"),
+            Some((
+                "D:/SteamLibrary/steamapps/common/Elden Ring",
+                "file:///D:/SteamLibrary/steamapps/common/Elden%20Ring"
+            ))
         );
         assert_eq!(
             metadata_label(metadata, "AppID"),
@@ -2128,10 +2592,10 @@ mod tests {
         assert_eq!(harness.fake.http_requests[1].timeout_ms, Some(5_000));
         assert_eq!(harness.fake.cache_writes.len(), 1);
         let write = &harness.fake.cache_writes[0];
-        assert_eq!(write.key, "store:v1:1245620");
+        assert_eq!(write.key, "store:v3:english:1245620");
         assert_eq!(write.ttl_secs, 604_800);
         assert_eq!(
-            harness.fake.cache.get("store:v1:1245620"),
+            harness.fake.cache.get("store:v3:english:1245620"),
             Some(&write.value)
         );
         let cached: StoreEnrichment =
@@ -2145,7 +2609,7 @@ mod tests {
 
     #[test]
     fn view_details_cache_hit_skips_http_fetch() {
-        let mut fake = sample_fake_host();
+        let mut fake = sample_complete_fake_host();
         fake.cache.insert(
             store::cache_key(1_245_620),
             serde_json::to_string(&sample_enrichment()).expect("serialize enrichment"),
@@ -2178,7 +2642,7 @@ mod tests {
         );
         assert_eq!(
             metadata_label(&detail.content.metadata, "User Score"),
-            Some(("92% Very Positive", Tone::Success))
+            Some(("92% Very Positive · 1,000 reviews", Tone::Success))
         );
         assert_eq!(harness.events, vec!["request:host.cache_get".to_string()]);
         assert!(harness.notifications.is_empty());
@@ -2192,7 +2656,7 @@ mod tests {
 
     #[test]
     fn view_details_offline_falls_back_to_local_metadata() {
-        let mut harness = Harness::spawn(sample_fake_host());
+        let mut harness = Harness::spawn(sample_complete_fake_host());
         harness.initialize();
         open_library(&mut harness);
         harness.events.clear();
@@ -2224,10 +2688,8 @@ mod tests {
             IconSource::File("C:/Steam/appcache/librarycache/1245620/library_hero.jpg".to_string())
         );
         let markdown = detail.content.markdown.as_deref().expect("detail markdown");
-        assert!(markdown.contains("# Elden Ring"));
-        assert!(markdown.contains("Installed locally in Steam at `D:/SteamLibrary`."));
-        assert!(!markdown.contains("## Highlights"));
-        assert!(markdown.contains("## Installation"));
+        assert_eq!(markdown, "# Elden Ring\n\n");
+        assert!(!markdown.contains("## Installation"));
         let metadata = &detail.content.metadata;
         assert_eq!(metadata_label(metadata, "Developer"), None);
         assert_eq!(metadata_label(metadata, "User Score"), None);
@@ -2265,8 +2727,8 @@ mod tests {
     }
 
     #[test]
-    fn view_details_partial_store_failure_keeps_available_enrichment() {
-        let mut fake = sample_fake_host();
+    fn view_details_partial_store_failure_keeps_enrichment_without_caching_it() {
+        let mut fake = sample_complete_fake_host();
         let details_url = store::appdetails_url(1_245_620);
         let reviews_url = store::appreviews_url(1_245_620);
         fake.set_http_response(&details_url, 503, "service unavailable");
@@ -2297,24 +2759,17 @@ mod tests {
         assert_eq!(metadata_label(metadata, "Developer"), None);
         assert_eq!(
             metadata_label(metadata, "User Score"),
-            Some(("92% Very Positive", Tone::Success))
+            Some(("92% Very Positive · 1,000 reviews", Tone::Success))
         );
         assert_eq!(metadata_tags(metadata, "Tags"), None);
-        assert!(
-            detail
-                .content
-                .markdown
-                .as_deref()
-                .expect("detail markdown")
-                .contains("Installed locally in Steam at `D:/SteamLibrary`.")
+        assert_eq!(
+            detail.content.markdown.as_deref().expect("detail markdown"),
+            "# Elden Ring\n\n"
         );
+        assert_eq!(metadata_tags(metadata, "Features"), None);
         assert_eq!(harness.fake.http_requests.len(), 2);
-        assert_eq!(harness.fake.cache_writes.len(), 1);
-        let cached: StoreEnrichment =
-            serde_json::from_str(&harness.fake.cache_writes[0].value).expect("cached JSON");
-        assert_eq!(cached.review_percent, Some(92));
-        assert_eq!(cached.review_desc.as_deref(), Some("Very Positive"));
-        assert_eq!(cached.developers, Vec::<String>::new());
+        assert!(harness.fake.cache_writes.is_empty());
+        assert!(harness.fake.cache.is_empty());
         assert_eq!(
             harness.events,
             vec![
@@ -2322,9 +2777,218 @@ mod tests {
                 "notification:ui.render".to_string(),
                 "request:host.http_fetch".to_string(),
                 "request:host.http_fetch".to_string(),
-                "request:host.cache_set".to_string(),
             ]
         );
+
+        harness.call_ok(methods::SHUTDOWN, Value::Null);
+        let (_, result, _) = harness.finish();
+        assert!(result.is_ok(), "run_io failed: {result:?}");
+    }
+
+    #[test]
+    fn detail_view_includes_extended_metadata_links_and_actions() {
+        let app = SteamApp {
+            appid: 1_245_620,
+            name: "Elden Ring".to_string(),
+            installdir: "ELDEN RING".to_string(),
+            size_on_disk: 70 * 1024_u64.pow(3),
+            last_played: 1_710_000_000,
+            state_flags: 6,
+            kind: crate::steam::SteamAppKind::Game,
+            library_folder: "D:/SteamLibrary".to_string(),
+        };
+        let mut enrichment = sample_enrichment();
+        enrichment.release_coming_soon = Some(true);
+        enrichment.release_date = Some("1 Jan, 2027".to_string());
+        let content = build_detail_content(None, &app, Some(&enrichment));
+        let markdown = content.markdown.as_deref().expect("detail markdown");
+        assert!(markdown.contains("## About"));
+        assert!(markdown.contains("Second paragraph."));
+        assert!(markdown.contains("## System Requirements"));
+        assert!(!markdown.contains("## Installation"));
+        assert!(!markdown.contains("D:/SteamLibrary"));
+        assert!(!markdown.contains("1245620"));
+        assert!(!markdown.contains("70.0 GB"));
+
+        let metadata = &content.metadata;
+        assert_eq!(
+            metadata_label(metadata, "Publisher"),
+            Some((
+                "FromSoftware Inc., Bandai Namco Entertainment",
+                Tone::Neutral
+            ))
+        );
+        assert_eq!(
+            metadata_label(metadata, "Release"),
+            Some(("Coming soon · 1 Jan, 2027", Tone::Accent))
+        );
+        assert_eq!(
+            metadata_label(metadata, "User Score"),
+            Some(("92% Very Positive · 1,000 reviews", Tone::Success))
+        );
+        assert_eq!(
+            metadata_label(metadata, "Price"),
+            Some(("$59.99 → $29.99 (50% off)", Tone::Success))
+        );
+        assert_eq!(
+            metadata_label(metadata, "Status"),
+            Some(("Update pending", Tone::Warning))
+        );
+        assert_eq!(
+            metadata_link(metadata, "Reviews"),
+            Some((
+                "Read user reviews",
+                "https://store.steampowered.com/app/1245620/reviews/"
+            ))
+        );
+        assert_eq!(
+            metadata_link(metadata, "Screenshots"),
+            Some((
+                "View screenshots",
+                "https://store.steampowered.com/app/1245620/screenshots/"
+            ))
+        );
+        assert_eq!(
+            metadata_link(metadata, "Community"),
+            Some((
+                "Open Steam Community",
+                "https://steamcommunity.com/app/1245620"
+            ))
+        );
+        assert_eq!(
+            metadata_link(metadata, "Install Folder"),
+            Some((
+                "D:/SteamLibrary/steamapps/common/ELDEN RING",
+                "file:///D:/SteamLibrary/steamapps/common/ELDEN%20RING"
+            ))
+        );
+        let features = metadata_tags(metadata, "Features").expect("feature chips");
+        assert_eq!(features.len(), 3);
+        assert_eq!(features[0].tone, Tone::Success);
+        assert_eq!(features[2].tone, Tone::Accent);
+        assert_eq!(metadata_tags(metadata, "Tags").expect("tags").len(), 1);
+
+        let actions = build_detail_actions(&app);
+        let ids = action_ids(&actions);
+        assert!(ids.contains(&"copy-install-path"));
+        assert!(ids.contains(&"copy-store-url"));
+        let copy_install = actions.sections[0]
+            .actions
+            .iter()
+            .find(|action| action.id == "copy-install-path")
+            .expect("copy install action");
+        assert!(matches!(
+            &copy_install.kind,
+            ActionKind::CopyText { text, .. }
+                if text == "D:/SteamLibrary/steamapps/common/ELDEN RING"
+        ));
+        let copy_store = actions.sections[0]
+            .actions
+            .iter()
+            .find(|action| action.id == "copy-store-url")
+            .expect("copy store action");
+        assert!(matches!(
+            &copy_store.kind,
+            ActionKind::CopyText { text, .. }
+                if text == "https://store.steampowered.com/app/1245620"
+        ));
+    }
+
+    #[test]
+    fn detail_markdown_escapes_remote_text() {
+        let app = SteamApp {
+            appid: 42,
+            name: "Test #Game".to_string(),
+            installdir: "Test Game".to_string(),
+            size_on_disk: 0,
+            last_played: 0,
+            state_flags: 4,
+            kind: crate::steam::SteamAppKind::Game,
+            library_folder: "C:/Steam".to_string(),
+        };
+        let enrichment = StoreEnrichment {
+            short_description: Some("# Hello [world](https://example.com) *text*".to_string()),
+            ..StoreEnrichment::default()
+        };
+        let content = build_detail_content(None, &app, Some(&enrichment));
+        let markdown = content.markdown.expect("detail markdown");
+        assert!(markdown.starts_with("# Test \\#Game"));
+        assert!(markdown.contains("\\# Hello \\[world\\](https://example.com) \\*text\\*"));
+        assert!(!markdown.contains("\n# Hello"));
+    }
+
+    #[test]
+    fn store_language_preference_controls_requests_and_cache_keys() {
+        let mut fake = sample_complete_fake_host();
+        let details_url = store::appdetails_url_for_language(1_245_620, "french");
+        let reviews_url = store::appreviews_url_for_language(1_245_620, "french");
+        fake.set_http_response(&details_url, 200, APP_DETAILS_BODY);
+        fake.set_http_response(&reviews_url, 200, APP_REVIEWS_BODY);
+        let mut harness = Harness::spawn(fake);
+        harness.initialize_with_language("french");
+        open_library(&mut harness);
+        harness.fake.http_requests.clear();
+
+        let _: RenderFrame = serde_json::from_value(harness.call_ok(
+            methods::EVENT_ACTION_INVOKED,
+            json!({
+                "command_id": "library",
+                "view_id": "library",
+                "item_id": "1245620",
+                "action_id": "view-details",
+                "payload": { "appid": 1245620 }
+            }),
+        ))
+        .expect("localized detail frame");
+        assert_eq!(
+            harness
+                .fake
+                .http_requests
+                .iter()
+                .map(|request| request.url.as_str())
+                .collect::<Vec<_>>(),
+            vec![details_url.as_str(), reviews_url.as_str()]
+        );
+        assert_eq!(
+            harness.fake.cache_writes[0].key,
+            store::cache_key_for_language(1_245_620, "french")
+        );
+
+        harness.call_ok(methods::SHUTDOWN, Value::Null);
+        let (_, result, _) = harness.finish();
+        assert!(result.is_ok(), "run_io failed: {result:?}");
+    }
+
+    #[test]
+    fn refresh_details_invalidates_cache_and_fetches_again() {
+        let mut fake = sample_complete_fake_host();
+        let key = store::cache_key(1_245_620);
+        fake.cache.insert(
+            key.clone(),
+            serde_json::to_string(&sample_enrichment()).expect("serialize enrichment"),
+        );
+        fake.set_http_response(&store::appdetails_url(1_245_620), 200, APP_DETAILS_BODY);
+        fake.set_http_response(&store::appreviews_url(1_245_620), 200, APP_REVIEWS_BODY);
+        let mut harness = Harness::spawn(fake);
+        harness.initialize();
+        open_library(&mut harness);
+        harness.fake.http_requests.clear();
+
+        let frame: RenderFrame = serde_json::from_value(harness.call_ok(
+            methods::EVENT_ACTION_INVOKED,
+            json!({
+                "command_id": "library",
+                "view_id": "detail-1245620",
+                "item_id": "1245620",
+                "action_id": "refresh-details",
+                "payload": { "appid": 1245620 }
+            }),
+        ))
+        .expect("refresh detail frame");
+        assert_eq!(frame.nav, NavDirective::Replace);
+        assert_eq!(harness.fake.cache_deletes, vec![key]);
+        assert_eq!(harness.fake.http_requests.len(), 2);
+        assert_eq!(harness.fake.cache_writes.len(), 1);
 
         harness.call_ok(methods::SHUTDOWN, Value::Null);
         let (_, result, _) = harness.finish();

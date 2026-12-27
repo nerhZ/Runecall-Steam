@@ -8,20 +8,56 @@ use serde::{Deserialize, Serialize};
 
 pub const STORE_CACHE_TTL_SECS: u64 = 604_800;
 pub const STORE_HTTP_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_STORE_LANGUAGE: &str = "english";
 
 const STORE_API_BASE: &str = "https://store.steampowered.com";
+
+fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+pub fn normalize_store_language(raw: &str) -> String {
+    let language = raw.trim().to_ascii_lowercase();
+    if language.is_empty() {
+        return DEFAULT_STORE_LANGUAGE.to_string();
+    }
+    if language
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+    {
+        language
+    } else {
+        DEFAULT_STORE_LANGUAGE.to_string()
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoreEnrichment {
     pub short_description: Option<String>,
+    pub about_description: Option<String>,
+    #[serde(deserialize_with = "null_default")]
     pub developers: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     pub publishers: Vec<String>,
     pub release_date: Option<String>,
+    pub release_coming_soon: Option<bool>,
+    #[serde(deserialize_with = "null_default")]
     pub genres: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     pub categories: Vec<String>,
+    pub system_requirements: Option<String>,
     pub review_percent: Option<u8>,
     pub review_desc: Option<String>,
+    pub review_count: Option<u64>,
+    pub is_free: Option<bool>,
+    pub price_final_formatted: Option<String>,
+    pub price_initial_formatted: Option<String>,
+    pub price_discount_percent: Option<u8>,
 }
 
 impl StoreEnrichment {
@@ -29,24 +65,41 @@ impl StoreEnrichment {
         self.short_description
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
+            || self
+                .about_description
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
             || !self.developers.is_empty()
             || !self.publishers.is_empty()
             || self
                 .release_date
                 .as_deref()
                 .is_some_and(|value| !value.trim().is_empty())
+            || self.release_coming_soon == Some(true)
             || !self.genres.is_empty()
             || !self.categories.is_empty()
+            || self
+                .system_requirements
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
             || self.review_percent.is_some()
+            || self.review_count.is_some_and(|count| count > 0)
             || self
                 .review_desc
                 .as_deref()
                 .is_some_and(|value| !value.trim().is_empty())
+            || self.is_free == Some(true)
+            || self.price_final_formatted.is_some()
+            || self.price_initial_formatted.is_some()
+            || self.price_discount_percent.is_some()
     }
 
     fn merge(&mut self, other: Self) {
         if self.short_description.is_none() {
             self.short_description = other.short_description;
+        }
+        if self.about_description.is_none() {
+            self.about_description = other.about_description;
         }
         if self.developers.is_empty() {
             self.developers = other.developers;
@@ -57,11 +110,17 @@ impl StoreEnrichment {
         if self.release_date.is_none() {
             self.release_date = other.release_date;
         }
+        if self.release_coming_soon.is_none() {
+            self.release_coming_soon = other.release_coming_soon;
+        }
         if self.genres.is_empty() {
             self.genres = other.genres;
         }
         if self.categories.is_empty() {
             self.categories = other.categories;
+        }
+        if self.system_requirements.is_none() {
+            self.system_requirements = other.system_requirements;
         }
         if self.review_percent.is_none() {
             self.review_percent = other.review_percent;
@@ -69,25 +128,63 @@ impl StoreEnrichment {
         if self.review_desc.is_none() {
             self.review_desc = other.review_desc;
         }
+        if self.review_count.is_none() {
+            self.review_count = other.review_count;
+        }
+        if self.is_free.is_none() {
+            self.is_free = other.is_free;
+        }
+        if self.price_final_formatted.is_none() {
+            self.price_final_formatted = other.price_final_formatted;
+        }
+        if self.price_initial_formatted.is_none() {
+            self.price_initial_formatted = other.price_initial_formatted;
+        }
+        if self.price_discount_percent.is_none() {
+            self.price_discount_percent = other.price_discount_percent;
+        }
     }
 }
 
+#[cfg(test)]
 pub fn cache_key(appid: u64) -> String {
-    format!("store:v1:{appid}")
+    cache_key_for_language(appid, DEFAULT_STORE_LANGUAGE)
 }
 
+pub fn cache_key_for_language(appid: u64, language: &str) -> String {
+    format!("store:v3:{}:{}", normalize_store_language(language), appid)
+}
+
+#[cfg(test)]
 pub fn appdetails_url(appid: u64) -> String {
-    format!("{STORE_API_BASE}/api/appdetails?appids={appid}&l=english")
+    appdetails_url_for_language(appid, DEFAULT_STORE_LANGUAGE)
 }
 
-pub fn appreviews_url(appid: u64) -> String {
+pub fn appdetails_url_for_language(appid: u64, language: &str) -> String {
     format!(
-        "{STORE_API_BASE}/appreviews/{appid}?json=1&num_per_page=0&language=all&purchase_type=all"
+        "{STORE_API_BASE}/api/appdetails?appids={appid}&l={}",
+        normalize_store_language(language)
     )
 }
 
-pub fn load_cached(host: &mut HostClient<'_>, appid: u64) -> Option<StoreEnrichment> {
-    let key = cache_key(appid);
+#[cfg(test)]
+pub fn appreviews_url(appid: u64) -> String {
+    appreviews_url_for_language(appid, DEFAULT_STORE_LANGUAGE)
+}
+
+pub fn appreviews_url_for_language(appid: u64, language: &str) -> String {
+    format!(
+        "{STORE_API_BASE}/appreviews/{appid}?json=1&num_per_page=0&language={}&purchase_type=all",
+        normalize_store_language(language)
+    )
+}
+
+pub fn load_cached(
+    host: &mut HostClient<'_>,
+    appid: u64,
+    language: &str,
+) -> Option<StoreEnrichment> {
+    let key = cache_key_for_language(appid, language);
     match host.cache_get(key) {
         Ok(Some(raw)) => match serde_json::from_str::<StoreEnrichment>(&raw) {
             Ok(enrichment) if enrichment.is_useful() => Some(enrichment),
@@ -105,10 +202,12 @@ pub fn load_cached(host: &mut HostClient<'_>, appid: u64) -> Option<StoreEnrichm
     }
 }
 
-pub fn fetch_and_cache(host: &mut HostClient<'_>, appid: u64) -> StoreEnrichment {
-    let details =
-        fetch_json(host, &appdetails_url(appid)).and_then(|body| parse_appdetails(&body, appid));
-    let reviews = fetch_json(host, &appreviews_url(appid)).and_then(|body| parse_appreviews(&body));
+pub fn fetch_and_cache(host: &mut HostClient<'_>, appid: u64, language: &str) -> StoreEnrichment {
+    let details = fetch_json(host, &appdetails_url_for_language(appid, language))
+        .and_then(|body| parse_appdetails(&body, appid));
+    let reviews = fetch_json(host, &appreviews_url_for_language(appid, language))
+        .and_then(|body| parse_appreviews(&body));
+    let complete = details.is_some() && reviews.is_some();
 
     let mut enrichment = StoreEnrichment::default();
     if let Some(details) = details {
@@ -118,10 +217,16 @@ pub fn fetch_and_cache(host: &mut HostClient<'_>, appid: u64) -> StoreEnrichment
         enrichment.merge(reviews);
     }
 
-    if enrichment.is_useful() {
+    // A partial response is useful for the current frame, but must not suppress
+    // retries of the failed endpoint for the full cache TTL.
+    if complete && enrichment.is_useful() {
         match serde_json::to_string(&enrichment) {
             Ok(json) => {
-                if let Err(error) = host.cache_set(cache_key(appid), json, STORE_CACHE_TTL_SECS) {
+                if let Err(error) = host.cache_set(
+                    cache_key_for_language(appid, language),
+                    json,
+                    STORE_CACHE_TTL_SECS,
+                ) {
                     eprintln!("runecall-steam: failed to cache store data for {appid}: {error}");
                 }
             }
@@ -168,17 +273,44 @@ struct AppDetailsEnvelope {
 #[serde(default)]
 struct AppDetailsData {
     short_description: Option<String>,
+    detailed_description: Option<String>,
+    about_the_game: Option<String>,
+    #[serde(deserialize_with = "null_default")]
     developers: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
     publishers: Vec<String>,
     release_date: Option<ReleaseDate>,
+    #[serde(deserialize_with = "null_default")]
     genres: Vec<NamedValue>,
+    #[serde(deserialize_with = "null_default")]
     categories: Vec<NamedValue>,
+    windows_requirement: Option<SystemRequirement>,
+    mac_requirement: Option<SystemRequirement>,
+    linux_requirement: Option<SystemRequirement>,
+    is_free: Option<bool>,
+    price_overview: Option<PriceOverview>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ReleaseDate {
     date: Option<String>,
+    coming_soon: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SystemRequirement {
+    minimum: Option<String>,
+    recommended: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PriceOverview {
+    final_formatted: Option<String>,
+    initial_formatted: Option<String>,
+    discount_percent: Option<u8>,
 }
 
 #[derive(Deserialize, Default)]
@@ -202,6 +334,39 @@ struct QuerySummary {
     total_reviews: Option<u64>,
 }
 
+fn requirement_text(requirement: &SystemRequirement) -> Option<String> {
+    let minimum = requirement.minimum.as_deref().and_then(clean_html_blocks);
+    let recommended = requirement
+        .recommended
+        .as_deref()
+        .and_then(clean_html_blocks);
+    match (minimum, recommended) {
+        (Some(minimum), Some(recommended)) => Some(format!(
+            "Minimum:\n{minimum}\n\nRecommended:\n{recommended}"
+        )),
+        (Some(minimum), None) => Some(format!("Minimum:\n{minimum}")),
+        (None, Some(recommended)) => Some(format!("Recommended:\n{recommended}")),
+        (None, None) => None,
+    }
+}
+
+fn system_requirements_text(data: &AppDetailsData) -> Option<String> {
+    let mut sections = Vec::new();
+    for (platform, requirement) in [
+        ("Windows", data.windows_requirement.as_ref()),
+        ("macOS", data.mac_requirement.as_ref()),
+        ("Linux", data.linux_requirement.as_ref()),
+    ] {
+        let Some(requirement) = requirement else {
+            continue;
+        };
+        if let Some(text) = requirement_text(requirement) {
+            sections.push(format!("{platform}:\n{text}"));
+        }
+    }
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
 pub fn parse_appdetails(body: &str, appid: u64) -> Option<StoreEnrichment> {
     let parsed: BTreeMap<String, AppDetailsEnvelope> = serde_json::from_str(body).ok()?;
     let envelope = parsed.get(&appid.to_string())?;
@@ -211,6 +376,11 @@ pub fn parse_appdetails(body: &str, appid: u64) -> Option<StoreEnrichment> {
     let data = envelope.data.as_ref()?;
 
     let short_description = data.short_description.as_deref().and_then(clean_html_text);
+    let about_description = data
+        .detailed_description
+        .as_deref()
+        .and_then(clean_html_blocks)
+        .or_else(|| data.about_the_game.as_deref().and_then(clean_html_blocks));
     let developers = clean_names(data.developers.iter().cloned());
     let publishers = clean_names(data.publishers.iter().cloned());
     let release_date = data
@@ -218,6 +388,10 @@ pub fn parse_appdetails(body: &str, appid: u64) -> Option<StoreEnrichment> {
         .as_ref()
         .and_then(|release| release.date.as_deref())
         .and_then(trimmed_non_empty);
+    let release_coming_soon = data
+        .release_date
+        .as_ref()
+        .and_then(|release| release.coming_soon);
     let genres = clean_names(
         data.genres
             .iter()
@@ -228,16 +402,24 @@ pub fn parse_appdetails(body: &str, appid: u64) -> Option<StoreEnrichment> {
             .iter()
             .filter_map(|category| category.description.clone()),
     );
+    let system_requirements = system_requirements_text(data);
+    let price = data.price_overview.as_ref();
 
     Some(StoreEnrichment {
         short_description,
+        about_description,
         developers,
         publishers,
         release_date,
+        release_coming_soon,
         genres,
         categories,
-        review_percent: None,
-        review_desc: None,
+        system_requirements,
+        is_free: data.is_free,
+        price_final_formatted: price.and_then(|price| price.final_formatted.clone()),
+        price_initial_formatted: price.and_then(|price| price.initial_formatted.clone()),
+        price_discount_percent: price.and_then(|price| price.discount_percent),
+        ..StoreEnrichment::default()
     })
 }
 
@@ -261,6 +443,7 @@ pub fn parse_appreviews(body: &str) -> Option<StoreEnrichment> {
     Some(StoreEnrichment {
         review_percent,
         review_desc,
+        review_count: summary.total_reviews,
         ..StoreEnrichment::default()
     })
 }
@@ -272,7 +455,24 @@ pub fn clean_html_text(raw: &str) -> Option<String> {
     (!collapsed.is_empty()).then_some(collapsed)
 }
 
+pub fn clean_html_blocks(raw: &str) -> Option<String> {
+    let stripped = strip_html_tags_with_separator(raw, "\n");
+    let decoded = decode_html_entities(&stripped);
+    let mut lines = Vec::new();
+    for line in decoded.lines() {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 fn strip_html_tags(input: &str) -> String {
+    strip_html_tags_with_separator(input, " ")
+}
+
+fn strip_html_tags_with_separator(input: &str, block_separator: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(tag_start) = rest.find('<') {
@@ -290,7 +490,7 @@ fn strip_html_tags(input: &str) -> String {
         if is_tag_candidate && let Some(tag_end) = find_tag_end(after_open) {
             let tag_body = &after_open[..tag_end];
             if html_tag_name(tag_body).as_deref().is_some_and(is_block_tag) {
-                output.push(' ');
+                output.push_str(block_separator);
             }
             rest = &after_open[tag_end + 1..];
         } else {
@@ -475,6 +675,7 @@ mod tests {
         let parsed = parse_appreviews(body).expect("valid reviews");
         assert_eq!(parsed.review_percent, Some(92));
         assert_eq!(parsed.review_desc.as_deref(), Some("Very Positive"));
+        assert_eq!(parsed.review_count, Some(100));
         assert_eq!(parsed.short_description, None);
 
         let zero = r#"
@@ -498,6 +699,47 @@ mod tests {
 
         let missing_summary = r#"{ "success": 1 }"#;
         assert_eq!(parse_appreviews(missing_summary), None);
+    }
+
+    #[test]
+    fn parses_extended_details_and_preserves_block_text() {
+        let body = r#"{
+            "42": {
+                "success": true,
+                "data": {
+                    "detailed_description": "<p>First paragraph.</p><p>Second paragraph.</p>",
+                    "release_date": { "coming_soon": true, "date": "1 Jan, 2027" },
+                    "windows_requirement": {
+                        "minimum": "<strong>OS:</strong> Windows 10",
+                        "recommended": "<strong>OS:</strong> Windows 11"
+                    },
+                    "is_free": false,
+                    "price_overview": {
+                        "initial_formatted": "$20.00",
+                        "final_formatted": "$10.00",
+                        "discount_percent": 50
+                    }
+                }
+            }
+        }"#;
+        let parsed = parse_appdetails(body, 42).expect("extended appdetails");
+        assert_eq!(
+            parsed.about_description.as_deref(),
+            Some("First paragraph.\nSecond paragraph.")
+        );
+        assert_eq!(parsed.release_coming_soon, Some(true));
+        assert_eq!(
+            parsed.system_requirements.as_deref(),
+            Some("Windows:\nMinimum:\nOS: Windows 10\n\nRecommended:\nOS: Windows 11")
+        );
+        assert_eq!(parsed.is_free, Some(false));
+        assert_eq!(parsed.price_initial_formatted.as_deref(), Some("$20.00"));
+        assert_eq!(parsed.price_final_formatted.as_deref(), Some("$10.00"));
+        assert_eq!(parsed.price_discount_percent, Some(50));
+        assert_eq!(
+            clean_html_blocks("<p>One</p><p>Two<br>Three</p>").as_deref(),
+            Some("One\nTwo\nThree")
+        );
     }
 
     #[test]
@@ -547,15 +789,55 @@ mod tests {
     }
 
     #[test]
+    fn null_arrays_and_language_specific_cache_keys_are_supported() {
+        let body = r#"{
+            "1245620": {
+                "success": true,
+                "data": {
+                    "developers": null,
+                    "publishers": null,
+                    "genres": null,
+                    "categories": null
+                }
+            }
+        }"#;
+        let parsed = parse_appdetails(body, 1_245_620).expect("null arrays are valid");
+        assert!(parsed.developers.is_empty());
+        assert!(parsed.publishers.is_empty());
+        assert!(parsed.genres.is_empty());
+        assert!(parsed.categories.is_empty());
+
+        let cached: StoreEnrichment = serde_json::from_str(
+            r#"{"developers":null,"publishers":null,"genres":null,"categories":null}"#,
+        )
+        .expect("null cached arrays are valid");
+        assert!(cached.developers.is_empty());
+
+        assert_eq!(
+            cache_key_for_language(1_245_620, "French"),
+            "store:v3:french:1245620"
+        );
+        assert_eq!(
+            appdetails_url_for_language(1_245_620, "french"),
+            "https://store.steampowered.com/api/appdetails?appids=1245620&l=french"
+        );
+        assert_eq!(
+            appreviews_url_for_language(1_245_620, "french"),
+            "https://store.steampowered.com/appreviews/1245620?json=1&num_per_page=0&language=french&purchase_type=all"
+        );
+        assert_eq!(normalize_store_language(" bad language "), "english");
+    }
+
+    #[test]
     fn urls_and_cache_key_match_store_api_contract() {
-        assert_eq!(cache_key(1_245_620), "store:v1:1245620");
+        assert_eq!(cache_key(1_245_620), "store:v3:english:1245620");
         assert_eq!(
             appdetails_url(1_245_620),
             "https://store.steampowered.com/api/appdetails?appids=1245620&l=english"
         );
         assert_eq!(
             appreviews_url(1_245_620),
-            "https://store.steampowered.com/appreviews/1245620?json=1&num_per_page=0&language=all&purchase_type=all"
+            "https://store.steampowered.com/appreviews/1245620?json=1&num_per_page=0&language=english&purchase_type=all"
         );
         assert_eq!(STORE_CACHE_TTL_SECS, 604_800);
         assert_eq!(STORE_HTTP_TIMEOUT_MS, 5_000);
