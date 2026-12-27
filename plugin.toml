@@ -1,6 +1,6 @@
 id = "steam"
 name = "Steam"
-version = "0.1.0"
+version = "0.1.1"
 protocol = 1
 description = "Browse and launch installed Steam games from your local Steam library."
 author = "Runecall / Nerhz"
